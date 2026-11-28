@@ -5864,7 +5864,7 @@ wbtf:XI-IATI-WBTF-P124481,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P159668,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P106052,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P143834,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
-wbtf:XI-IATI-WBTF-P161406,wbtf,ML,100.0,21890934,single_country,17.57,-4.0,country_centroid
+wbtf:XI-IATI-WBTF-P161406,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P124612,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P129516,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
 wbtf:XI-IATI-WBTF-P131084,wbtf,ML,,,mixed_donor,17.57,-4.0,country_centroid
@@ -5925,8 +5925,8 @@ wbtf:XI-IATI-WBTF-P117906,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
 wbtf:XI-IATI-WBTF-P110943,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
 wbtf:XI-IATI-WBTF-P163207,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
 wbtf:XI-IATI-WBTF-P124198,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
-wbtf:XI-IATI-WBTF-P146294,wbtf,TG,100.0,24300648,single_country,8.62,0.82,country_centroid
-wbtf:XI-IATI-WBTF-P158078,wbtf,TG,100.0,4033270,single_country,8.62,0.82,country_centroid
+wbtf:XI-IATI-WBTF-P146294,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
+wbtf:XI-IATI-WBTF-P158078,wbtf,TG,,,mixed_donor,8.62,0.82,country_centroid
 kfw-db:DE-1-197766058,kfw-db,XW,100.0,2212536,single_country,14.2,-3.6,country_centroid
 kfw-db:DE-1-197966252,kfw-db,XW,100.0,3474505,single_country,14.2,-3.6,country_centroid
 kfw-db:DE-1-201266329,kfw-db,XC,100.0,10000000,single_country,2.4,15.6,country_centroid
