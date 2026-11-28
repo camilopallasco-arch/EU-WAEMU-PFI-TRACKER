@@ -389,6 +389,28 @@ def step_eutf():
     json.dump(out, open("raw/eutf/programmes.json", "w"), ensure_ascii=False, indent=0)
     print(len(country_pages), "country pages,", len(out), "EUTF programmes in Franc Zone countries")
 
+OECD_DONORS = ["4EU001", "FRA", "DEU", "NLD", "BEL", "ESP", "ITA", "PRT", "AUT", "DNK", "SWE", "FIN", "LUX", "IRL", "GRC"]
+
+
+def step_oecd():
+    """OECD Creditor Reporting System: project-level commitments 1999-2009 (current prices) from the EU institutions and
+    EU member states to the 14 Franc Zone countries. Used to fill the years before institutions published open data."""
+    import urllib.request, urllib.error, pathlib
+    out = pathlib.Path("raw/oecd")
+    out.mkdir(parents=True, exist_ok=True)
+    rec = "BEN+BFA+CIV+GNB+MLI+NER+SEN+TGO+CMR+CAF+TCD+COG+GNQ+GAB"
+    for d in OECD_DONORS:
+        url = (f"https://sdmx.oecd.org/dcd-public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.7/{d}.{rec}.....C.V.DD.."
+               f"?format=csvfilewithlabels&startPeriod=1999&endPeriod=2009")
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (EU-CFA tracker; research)"}), timeout=300).read()
+            (out / f"crs_{d}.csv").write_bytes(data)
+            rows = data.count(b"\n") - 1
+            print(f"   OECD {d}: {rows} rows")
+        except urllib.error.HTTPError as e:
+            print(f"   OECD {d}: no records ({e.code})" if e.code == 404 else f"   OECD {d}: error {e.code}; last saved file kept")
+
+
 def step_edfimc():
     """ElectriFI and AgriFI (EU-funded facilities managed by EDFI Management Company): projects in Franc Zone countries."""
     import re, json, time, html as H, urllib.request, pathlib
@@ -1451,6 +1473,55 @@ def step_normalize():
         if re.search(r"emergency trust fund|fonds fiduciaire d.urgence|\bEUTF\b", r["title"], re.I) and r["institution_id"] != "eu-eutf":
             r["note"] = (r["note"] + " Contribution to the EU Emergency Trust Fund for Africa: its Franc Zone programmes are listed under EUTF, so do not add the two.").strip()
 
+    # ---- OECD Creditor Reporting System, 1999-2009: fills the years before the institutions published open data.
+    # Only institutions in the tracker's scope; only institution-years that no other source covers (no double counting);
+    # debt relief left out (cancelling old debts is not new money). The EIB keeps its own, more complete data.
+    OECD_AGENCY = [(r"European Development Fund|European Commission", "eu-intpa"), (r"French Development Agency", "afd"), (r"Proparco", "proparco"),
+                   (r"KfW", "kfw-db"), (r"Deutsche Investitions", "deg"), (r"Netherlands Development Finance|\bFMO\b", "fmo"),
+                   (r"Belgian Investment", "bio"), (r"Euler Hermes", "allianz-trade-de"), (r"Ducroire|Credendo", "credendo"),
+                   (r"Swedish Export Credits", "ekn"), (r"FinnFund", "finnfund"), (r"SwedFund", "swedfund"), (r"Investment Fund for Developing", "ifu"),
+                   (r"COFIDES", "cofides"), (r"Cassa Depositi", "cdp"), (r"SIMEST", "simest"), (r"SOFID", "sofid"),
+                   (r"Austrian Development Bank|Oesterreichische Entwicklungsbank", "oeeb"), (r"Kontrollbank", "oekb"), (r"Atradius", "atradius-dsb")]
+    OECD_ISO = {"BEN": "BJ", "BFA": "BF", "CIV": "CI", "GNB": "GW", "MLI": "ML", "NER": "NE", "SEN": "SN", "TGO": "TG",
+                "CMR": "CM", "CAF": "CF", "TCD": "TD", "COG": "CG", "GNQ": "GQ", "GAB": "GA"}
+    covered = {(inv["institution_id"], inv["year"]) for inv in investments if inv.get("year")}
+    oecd_n, oecd_skipped = 0, 0
+    for f in sorted(glob.glob(str(RAW / "oecd" / "crs_*.csv"))):
+        for k, r in enumerate(csv.DictReader(open(f, encoding="utf-8-sig"))):
+            agency = r.get("DONOR_AGENCY") or r.get("Donor agency") or ""
+            inst = next((iid for rx, iid in OECD_AGENCY if re.search(rx, agency)), None)
+            year = (r.get("TIME_PERIOD") or "")[:4]
+            cc = OECD_ISO.get(r.get("RECIPIENT", ""))
+            if not inst or not cc or not ("1999" <= year <= "2009") or r.get("FLOW_TYPE") != "C" or inst not in {row[0] for row in INST}:
+                continue
+            if str(r.get("SECTOR", "")).startswith("600"):
+                continue                                          # debt relief
+            if (inst, year) in covered:
+                oecd_skipped += 1
+                continue                                          # another source already covers this institution and year
+            try:
+                usd = float(r.get("OBS_VALUE") or 0) * 10 ** int(float(r.get("UNIT_MULT") or 0))
+            except ValueError:
+                continue
+            if usd <= 0:
+                continue
+            measure, ftype = str(r.get("MEASURE", "")), str(r.get("FINANCETYPE_CODE", ""))
+            instrument = "Equity" if ftype.startswith("5") else "Grant" if measure == "11" or ftype.startswith("1") else "Loan" if measure in ("13", "14") or ftype.startswith("4") else "Unknown"
+            detail = {"11": "Grant (ODA)", "13": "Concessional loan (ODA)", "14": "Non-concessional (other official flows)"}.get(measure, r.get("Measure", ""))
+            sector = r.get("Sector", "")
+            title = (r.get("PROJECT_TITLE") or r.get("SHORT_DESCRIPTION") or "").strip()
+            if not title or re.fullmatch(r"(?i)semi-aggregates?|aggregated activities|n/?a|-", title):
+                title = f"{detail} reported to the OECD in aggregate form ({sector or 'sector not specified'})"
+            add(inst, "oecd-crs", f"OECD-{r.get('OECD_ID') or r.get('DONOR_PROJECT_ID') or ''}-{cc}-{year}-{pathlib.Path(f).stem}-{k}",
+                "https://data-explorer.oecd.org/vis?df[ds]=dsDisseminateFinalCloud&df[id]=DSD_CRS%40DF_CRS&df[ag]=OECD.DCD.FSD",
+                title, desc=r.get("LONG_DESCRIPTION") or "", instrument=instrument, instrument_detail=detail,
+                sector_broad=broad_sector(sector), sector_detail=sector, date=f"{year}-07-01", amount=usd, currency="USD",
+                shares={cc: 100.0}, method="single_country", basis="commitment",
+                note=f"OECD Creditor Reporting System, reported by {agency} (OECD ID {r.get('OECD_ID') or '-'}): commitment in US dollars "
+                     f"converted at the ECB's rate. Used only for years no other source covers.")
+            oecd_n += 1
+    print(f"OECD 1999-2009: {oecd_n} commitments added; {oecd_skipped} left out because another source already covers that institution and year")
+
     # ---- World Bank (IBRD/IDA): non-EU comparison layer
     wb_file = RAW / "nonEU" / "worldbank.json"
     if wb_file.exists():
@@ -1734,6 +1805,9 @@ def step_normalize():
          "Deals you add from information requests and reports; each row needs a source link.", ["manual"], "Per source", "Figures"),
         ("programmes", "Programme sources", "European Commission country pages, EEAS, UN, institutions", "https://international-partnerships.ec.europa.eu/policies/global-gateway_en", "Hand-checked, each programme links its own source",
          "Team Europe Initiatives, Global Gateway flagships, EU envelopes and national programmes.", [], "Per source", "Programmes"),
+        ("oecd-crs", "OECD Creditor Reporting System (1999-2009)", "OECD", "https://data-explorer.oecd.org/", "Data interface (SDMX), monthly",
+         "Project-level commitments of the EU institutions and EU member states' development banks, DFIs and export credit agencies in 1999-2009, "
+         "used only for institution-years that no other source covers; debt relief left out.", ["oecd-crs"], "OECD terms (free reuse with attribution)", "Figures"),
         ("wb-api", "World Bank projects", "World Bank", "https://projects.worldbank.org", "Projects API, monthly",
          "IBRD/IDA projects for the non-EU comparison.", ["wb-api"], "World Bank open data (CC BY 4.0)", "Non-EU comparison"),
         ("aiib-web", "AIIB project list", "Asian Infrastructure Investment Bank", "https://www.aiib.org/en/projects/list/index.html", "Project data file, monthly",
@@ -1746,8 +1820,6 @@ def step_normalize():
          "Country shapes (Natural Earth, public domain; Crimea redrawn as part of Ukraine), the 3D globe and the shape decoder (MIT and ISC licences).", [], "Public domain / MIT / ISC", "Map and software"),
         ("fts", "EU Financial Transparency System", "European Commission", "https://ec.europa.eu/budget/financial-transparency-system/index.html", "Yearly downloads (not yet used)",
          "Who receives EU budget money each year, including AFD, GIZ and Expertise France as implementers: the best cross-check for EU funds implemented by member-state agencies.", [], "European Commission reuse policy", "Recommended next"),
-        ("oecd-crs", "OECD Creditor Reporting System", "OECD", "https://data-explorer.oecd.org/", "Bulk files (not yet used)",
-         "Official development finance by agency since the 1970s: the route to fill 1999-2010.", [], "OECD terms (free reuse with attribution)", "Recommended next"),
         ("pwyf", "DFI Transparency Tool", "Publish What You Fund", "https://www.publishwhatyoufund.org/projects/dfi-transparency-tool/", "Reference (not yet used)",
          "How openly each development finance institution discloses: explains the gaps in this tracker.", [], PUB, "Recommended next"),
         ("teitracker", "Team Europe tracker", "European Commission (Capacity4dev)", "https://capacity4dev.europa.eu/resources/team-europe-tracker/dashboard/region/tei_en", "Requires a login (not used directly)",
@@ -1895,7 +1967,7 @@ def step_build():
     (ROOT / "site" / "tracker.json").write_bytes((ROOT / "data" / "tracker.json").read_bytes())
     print("site/tracker.json published for the network tracker")
 
-FETCH_STEPS = ["reference", "iati", "iati_regional", "proparco", "bio", "wp", "eib", "cofides", "noneu", "oeeb", "eutf", "edfimc"]
+FETCH_STEPS = ["reference", "iati", "iati_regional", "proparco", "bio", "wp", "eib", "cofides", "noneu", "oeeb", "eutf", "edfimc", "oecd"]
 
 def main(steps):
     inv = ROOT / "data" / "investments.csv"
