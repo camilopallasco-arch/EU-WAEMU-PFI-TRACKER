@@ -745,6 +745,11 @@ def step_normalize():
                           r"Sloven|Croatia|Estonia|Latvia|Lithuania|Cyprus|Malta", re.I)
     NON_EU_DONOR = re.compile(r"Japan|United Kingdom|\bUK\b|DFID|FCDO|Canada|Norway|Norweg|NORAD|Australia|Swiss|Switzerland|SDC|SECO|United States|USAID|"
                               r"Gates|Korea|China|Russia|Saudi|Kuwait|Qatar|Emirates|New Zealand|Iceland", re.I)
+    # Pooled funds: the World Bank often names only the donor that earmarked money into a fund whose other donors include
+    # non-European countries. Money channelled through such a fund is not European-only, whatever donor is named.
+    POOLED_FUND = re.compile(r"Global Partnership for Education|\bGPE\b|Green Climate Fund|\bCREWS\b|Climate Risk and Early Warning|"
+                             r"Multi[- ]?Donor|\bMDTF\b|Multi[- ]?Partner|Global Financing Facility|\bGFF\b|Global Facility|"
+                             r"Umbrella|Global Environment Facility|\bGEF\b|Global Fund", re.I)
 
     # Parent activities whose sub-activities are also published (AFD projects, Commission decisions) are skipped:
     # the money is counted once, at the sub-activity (contract) level.
@@ -839,11 +844,14 @@ def step_normalize():
             if inst == "wbtf":  # World Bank trust funds: keep only those financed by the EU or EU member states
                 donors = [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("participating-org[@role='1']")] + \
                          [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("transaction/provider-org")]
+                channels = [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("participating-org[@role='4']")] + \
+                           [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("transaction/provider-org")]
                 eu_d = [x for x in donors if EU_DONOR.search(x)]
                 non_eu = [x for x in donors if NON_EU_DONOR.search(x) and not EU_DONOR.search(x)]
+                pooled = [x for x in channels if POOLED_FUND.search(x)]
                 if not eu_d:
                     continue
-                mixed_donor = bool(non_eu)
+                mixed_donor = bool(non_eu) or bool(pooled)   # a pooled fund is mixed even when only a European donor is named
             # d-portal's commitment_eur is the whole-activity total (verified); country split happens in add()
             pts = {}
             for loc in a.findall("location"):
@@ -866,7 +874,7 @@ def step_normalize():
                 points=pts, basis=basis,
                 note=("EU money implemented by this agency on the EU's behalf: counted under the European Commission to avoid double counting. "
                       if eu_delegated else "Commission payment into an ElectriFI/AgriFI window: counted through that facility's own deals. "
-                      if facility_contribution else "World Bank trust fund with European and non-European donors: the European share is not published, so not counted. "
+                      if facility_contribution else "World Bank trust fund with European and non-European donors, or channelled through a multi-donor or global fund (such as the Global Partnership for Education or the Green Climate Fund): the European share is not published, so not counted. "
                       if mixed_donor else "") + {"commitment": "Amount: commitment in EUR (d-portal).",
                       "disbursement": "Amount: disbursements in EUR (no commitment reported).",
                       "budget": "Amount: budget figure from the publisher's IATI record (no commitment or disbursement reported).",
