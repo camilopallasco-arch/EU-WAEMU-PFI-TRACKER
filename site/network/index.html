@@ -138,7 +138,7 @@ svg text{font-family:var(--sans)}
   <div><div class="code">EU-CFA network tracker</div><h1>European public finance in the CFA franc zone: network, overlap, events</h1></div>
   <nav aria-label="Views">
     <button data-v="net" aria-pressed="true">Network</button><button data-v="ovl" aria-pressed="false">Overlap</button>
-    <button data-v="evt" aria-pressed="false">Events</button><button data-v="src" aria-pressed="false">Sources</button><button data-v="abt" aria-pressed="false">About</button>
+    <button data-v="abt" aria-pressed="false">About</button><button data-v="evt" aria-pressed="false">Events</button><button data-v="src" aria-pressed="false">Sources</button>
   </nav>
 </header>
 <main>
@@ -796,7 +796,7 @@ $("#about").innerHTML = `<h2>About this tracker</h2>
   <li>Overlap %: for two institutions, the share of the country–sector combinations where at least one of them is active in which both are (0% to 100%; deals with unpublished amounts count as activity). Co-financed projects: the number of projects both finance, found by matching their deal titles (see below).</li>
   <li>Co-financed projects: deals by different institutions in the same country, within three years of each other, whose titles share distinctive words. The shared words are shown as evidence. This is a rule-based match: check the sources before citing a project as co-financed.</li>
   <li>Events: hand-checked, each with its source; the build tests every source link and lists any that fail under Events.</li></ul>
-  <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + actorDirectory() + transparencySection();
+  <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + transparencySection() + actorDirectory();
 
 buildGraph();
 addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(buildGraph, 300); });
