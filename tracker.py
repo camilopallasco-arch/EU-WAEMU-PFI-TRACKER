@@ -1820,8 +1820,9 @@ def step_normalize():
          "Country shapes (Natural Earth, public domain; Crimea redrawn as part of Ukraine), the 3D globe and the shape decoder (MIT and ISC licences).", [], "Public domain / MIT / ISC", "Map and software"),
         ("fts", "EU Financial Transparency System", "European Commission", "https://ec.europa.eu/budget/financial-transparency-system/index.html", "Yearly downloads (not yet used)",
          "Who receives EU budget money each year, including AFD, GIZ and Expertise France as implementers: the best cross-check for EU funds implemented by member-state agencies.", [], "European Commission reuse policy", "Recommended next"),
-        ("pwyf", "DFI Transparency Tool", "Publish What You Fund", "https://www.publishwhatyoufund.org/projects/dfi-transparency-tool/", "Reference (not yet used)",
-         "How openly each development finance institution discloses: explains the gaps in this tracker.", [], PUB, "Recommended next"),
+        ("pwyf", "DFI Transparency Index 2025", "Publish What You Fund", "https://www.publishwhatyoufund.org/dfi-index/", "Reference (scores entered by hand)",
+         "How openly each assessed institution discloses (score out of 100), shown beside the institution in the About tab: explains the gaps in this tracker.",
+         [], "Public website; reuse with attribution", "Reference"),
         ("teitracker", "Team Europe tracker", "European Commission (Capacity4dev)", "https://capacity4dev.europa.eu/resources/team-europe-tracker/dashboard/region/tei_en", "Requires a login (not used directly)",
          "Official names and members of Team Europe Initiatives; only public pages are cited in this tracker.", [], "Login required", "Recommended next"),
     ]
@@ -1925,10 +1926,15 @@ def step_normalize():
     CONTRACTORS = [{"f": f["f"], "ms": f["ms"], "c": sorted(f["c"]), "v": round(f["v"]), "n": f["n"]} for f in _firms.values()]
     print(len(CONTRACTORS), "European contractor firms (AFD contract list)")
 
+    # Publish What You Fund, DFI Transparency Index 2025: how openly each assessed institution discloses (score out of 100).
+    # Non-sovereign (private-sector) portfolio; sovereign portfolio where assessed. Institutions not listed were not assessed.
+    PWYF_2025 = {"ebrd": "45.1/100 (public-sector portfolio 55.8)", "eib": "43.6/100 (public-sector portfolio 46.3)", "proparco": "43.5/100",
+                 "finnfund": "35.0/100", "swedfund": "34.2/100", "fmo": "32.9/100", "deg": "32.8/100", "bio": "32.4/100",
+                 "oeeb": "25.0/100", "ifu": "23.8/100"}
     # compact bundle for the website
     bundle = {"generated": TODAY, "programmes": PROGRAMMES,
               "places": {k: {"name": v[0], "lat": v[1], "lon": v[2]} for k, v in PARTICIPANT_PLACES.items()}, "countries": {k: {"name": v[1], "lat": v[2], "lon": v[3], "union": UNION[k]} for k, v in COUNTRIES.items()},
-              "institutions": inst_rows,
+              "institutions": [dict(r, transparency=PWYF_2025.get(r["institution_id"], "")) for r in inst_rows],
               "sectors": SECTOR_LIST, "peg_year": PEG_YEAR, "regional": regional,
               "comparators": [{"i": a["institution_id"], "c": a["country"], "s": comp_inv[a["investment_id"]]["sector_broad"],
                                "v": a["amount_attributed_eur"], "y": comp_inv[a["investment_id"]]["year"], "n": comp_inv[a["investment_id"]]["instrument"]}
@@ -2863,7 +2869,7 @@ function renderAbout() {
   for (const a of DATA.allocations) { const id = a.investment_id.split(":")[0]; byInst[id] = (byInst[id] || 0) + (a.amount_attributed_eur || 0); }
   const nDeals = {}; DATA.investments.forEach(i => nDeals[i.institution_id] = (nDeals[i.institution_id] || 0) + 1);
   const abc = (a, b) => a.name.localeCompare(b.name, "fr", {sensitivity: "base"});
-  const insts = DATA.institutions.map(i => ({name: i.name, ms: i.member_state, type: i.type, cov: i.coverage || "", v: byInst[i.institution_id] || 0, n: nDeals[i.institution_id] || 0}));
+  const insts = DATA.institutions.map(i => ({name: i.name, ms: i.member_state, type: i.type, cov: i.coverage || "", tr: i.transparency || "", v: byInst[i.institution_id] || 0, n: nDeals[i.institution_id] || 0}));
   const amount = x => x.note ? `<span class="meta">${esc(x.note)}</span>` : x.v ? `<span class="amt">${fmt(x.v)}</span>` : x.n ? `<span class="meta">deals recorded, amounts not published</span>` : "";
   const msName = c => MS[c] || c;
   const withDeals = x => x.n > 0;
@@ -2886,7 +2892,7 @@ function renderAbout() {
   // recipient countries
   const ct = {}; for (const a of DATA.allocations) { const t = (INST[a.investment_id.split(":")[0]] || {}).type; if (t === "Humanitarian aid" || t === "Foreign policy instrument") continue; ct[a.country] = (ct[a.country] || 0) + (a.amount_attributed_eur || 0); }
   const list = (items, extra) => `<ul>${items.slice().sort(abc).map(x => `<li><b>${esc(x.name)}</b>${extra ? extra(x) : ""} ${amount(x)}</li>`).join("")}</ul>`;
-  const msTag = x => x.ms ? ` <span class="meta">${esc(msName(x.ms))}</span>` : "";
+  const msTag = x => (x.ms ? ` <span class="meta">${esc(msName(x.ms))}</span>` : "") + (x.tr ? ` <span class="meta" title="Publish What You Fund, DFI Transparency Index 2025">· transparency ${esc(x.tr)}</span>` : "");
   const T = t => insts.filter(i => i.type === t && withDeals(i));
   const cats = [
     ["Member states and the European Union", "Totals of their institutions' Franc Zone investment.", Object.values(ms), null],
@@ -2907,7 +2913,7 @@ function renderAbout() {
     ["Non-EU comparison (Analysis only)", "Never included in European totals.", insts.filter(i => i.type === "Non-EU"), null]];
   document.getElementById("list").innerHTML = `<div class="abt">
     <p>The EU-CFA Public finance tracker maps European public investment in the 14 CFA franc countries of the WAEMU and CEMAC since the 1999 XOF/XAF–euro peg: European development banks and DFIs, promotional banks, export credit agencies, EU institutions and EU-majority or EU-financed multilateral channels, with the Team Europe and national programmes they run. Every deal links to its source record; the Sources tab lists every source, and "About the data" below explains the methods. Africa-wide programmes that name no country, such as Denmark's IFU Africa Facility (DKK 350m, 2025–2030), are not shown in the Programmes view.</p>
-    <h2 style="margin:14px 0 2px;font-size:16px">All actors</h2><p>By category, in alphabetical order.</p>` +
+    <h2 style="margin:14px 0 2px;font-size:16px">All actors</h2><p>By category, in alphabetical order. "Transparency" is the institution's score in Publish What You Fund's DFI Transparency Index 2025 (out of 100; most transparent assessed institution: 60.3). It helps explain gaps: the less an institution discloses, the less this tracker can record.</p>` +
     cats.filter(c => c[2].length).map(([t, note, items, extra]) => `<h3>${esc(t)} (${items.length})</h3>${note ? `<p>${esc(note)}</p>` : ""}${list(items, extra)}`).join("") + `</div>`;
 }
 
