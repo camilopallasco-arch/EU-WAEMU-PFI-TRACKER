@@ -724,28 +724,44 @@ function noAmount(n) {   // why an actor shows no euro amount
   if (n.k === "memberstate" || n.k === "institution") return "deals recorded, amounts not published";
   return "no amount published";
 }
-// ---------- TRANSPARENCY: Publish What You Fund's DFI Transparency Index 2025, shown as a gradient from least to most transparent
+// ---------- TRANSPARENCY: Publish What You Fund's two indices, each shown as a gradient from least to most transparent
+// Aid Transparency Index 2026 (aid agencies and the public-sector side of development banks), entered by hand from
+// publishwhatyoufund.org/the-index/2026/ ; the DFI Transparency Index 2025 scores come from the tracker's data.
+const ATI_2026 = [{id: "eu-intpa", n: "European Commission – DG International Partnerships", s: 85.1},
+                  {id: "afd", n: "Agence Française de Développement (AFD)", s: 66.9},
+                  {id: "ebrd", n: "EBRD – public-sector portfolio", s: 59.2},
+                  {id: "ebrd", n: "EBRD – private-sector portfolio", s: 55.3},
+                  {id: "a:AICS", n: "AICS – Italian Agency for Development Cooperation (implementing agency)", s: 63.1},
+                  {id: "a:AECID", n: "AECID – Spanish Agency for International Development Cooperation (implementing agency)", s: 62.7},
+                  {id: "a:GIZ", n: "GIZ – German development cooperation, BMZ (implementing agency)", s: 59.7}];
+function trBars(rows, label) {
+  const color = v => `hsl(${Math.round(Math.max(0, Math.min(100, v)) * 1.2)}, 70%, 48%)`;
+  const best = rows[0];
+  return `<div class="trgrad" aria-hidden="true"><span>Least transparent</span><span>Most transparent</span></div>
+    <div class="trbars">` + rows.map(r => `<div class="trrow" title="${esc(r.n)}: ${r.s}/100${r.sov != null ? ` (public-sector portfolio: ${r.sov}/100)` : ""}">
+      <div class="trname">${esc(r.n.length > 52 ? r.n.slice(0, 50) + "…" : r.n)}</div>
+      <div class="trtrack"><div class="trfill" style="width:${r.s}%;background:${color(r.s)}"></div><div class="trbest" style="left:${best.s}%" title="Best European score in this index: ${esc(best.n)}, ${best.s}/100"></div></div>
+      <div class="trval">${r.s.toFixed(1)}${r.sov != null ? `<span class="meta"> · public ${r.sov.toFixed(1)}</span>` : ""}</div></div>`).join("") + `</div>
+    <p class="hint">The thin white mark shows the best European score in ${label} (${esc(best.n)}, ${best.s}/100).</p>`;
+}
 function transparencySection() {
-  const rows = Object.entries(D.inst).map(([id, i]) => {
+  const dfi = Object.entries(D.inst).map(([id, i]) => {
     const m = String(i.tr || "").match(/([\d.]+)\/100/), sov = String(i.tr || "").match(/public-sector portfolio ([\d.]+)/);
-    return m ? {id, n: i.n, ms: i.ms, t: i.t, s: +m[1], sov: sov ? +sov[1] : null} : null;
+    return m ? {id, n: i.n, s: +m[1], sov: sov ? +sov[1] : null} : null;
   }).filter(Boolean).sort((a, b) => b.s - a.s);
-  if (!rows.length) return "";
-  const BEST = rows[0].s, BEST_NAME = rows[0].n;   // benchmark: the most transparent European institution assessed
-  // red (0) -> amber (50) -> green (100)
-  const color = v => { const h = Math.round(Math.max(0, Math.min(100, v)) * 1.2); return `hsl(${h}, 70%, 48%)`; };
-  const assessed = new Set(rows.map(r => r.id));
-  const notAssessed = Object.entries(D.inst).filter(([id, i]) => !assessed.has(id) && D.deals.some(d => d.i === id))
+  const ati = ATI_2026.slice().sort((a, b) => b.s - a.s);
+  if (!dfi.length && !ati.length) return "";
+  const assessed = new Set([...dfi.map(r => r.id), ...ati.map(r => r.id)]);
+  const notAssessed = Object.entries(D.inst).filter(([id]) => !assessed.has(id) && D.deals.some(d => d.i === id))
     .map(([, i]) => i.n).sort((a, b) => a.localeCompare(b, "fr", {sensitivity: "base"}));
   return `<h2 id="transparency">Transparency of the institutions</h2>
-    <p>How openly each institution discloses what it finances, according to <a href="https://www.publishwhatyoufund.org/dfi-index/" target="_blank" rel="noopener">Publish What You Fund's DFI Transparency Index 2025</a> (score out of 100, private-sector portfolio). The less an institution discloses, the less this network can show: low scores help explain gaps in the data.</p>
-    <div class="trgrad" aria-hidden="true"><span>Least transparent</span><span>Most transparent</span></div>
-    <div class="trbars">` + rows.map(r => `<div class="trrow" title="${esc(r.n)}: ${r.s}/100${r.sov != null ? ` (public-sector portfolio: ${r.sov}/100)` : ""}">
-      <div class="trname">${esc(r.n.length > 46 ? r.n.slice(0, 44) + "…" : r.n)}</div>
-      <div class="trtrack"><div class="trfill" style="width:${r.s}%;background:${color(r.s)}"></div><div class="trbest" style="left:${BEST}%" title="Most transparent European institution assessed: ${esc(BEST_NAME)}, ${BEST}/100"></div></div>
-      <div class="trval">${r.s.toFixed(1)}${r.sov != null ? `<span class="meta"> · public ${r.sov.toFixed(1)}</span>` : ""}</div></div>`).join("") + `</div>
-    <p class="hint">The thin white mark shows the best score among the European institutions assessed (${esc(BEST_NAME)}, ${BEST}/100). For the EIB and the EBRD, the score of their public-sector portfolio is shown too.</p>
-    ${notAssessed.length ? `<h3>Not assessed by the Index (${notAssessed.length})</h3><p class="hint">${notAssessed.map(esc).join(" · ")}</p>` : ""}`;
+    <p>How openly each institution discloses what it finances, according to Publish What You Fund's two indices (scores out of 100). The less an institution discloses, the less this network can show: low scores help explain gaps in the data. The two indices use different methods, so their scores should not be compared with each other.</p>
+    <h3>Aid and public finance: <a href="https://www.publishwhatyoufund.org/the-index/2026/" target="_blank" rel="noopener">Aid Transparency Index 2026</a></h3>
+    <p class="hint">Aid agencies and the public-sector side of development banks. Implementing agencies of EU funds in this network are included and marked as such.</p>` +
+    trBars(ati, "the Aid Transparency Index") +
+    (dfi.length ? `<h3>Private-sector finance: <a href="https://www.publishwhatyoufund.org/dfi-index/" target="_blank" rel="noopener">DFI Transparency Index 2025</a></h3>
+    <p class="hint">Development finance institutions' private-sector portfolios. For the EIB and the EBRD, the score of their public-sector portfolio is shown too.</p>` + trBars(dfi, "the DFI Transparency Index") : "") +
+    (notAssessed.length ? `<h3>Not assessed by either index (${notAssessed.length})</h3><p class="hint">${notAssessed.map(esc).join(" · ")}. KfW and the EIB were assessed in the 2024 Aid Transparency Index but are not in the 2026 edition.</p>` : "");
 }
 
 function actorDirectory() {
