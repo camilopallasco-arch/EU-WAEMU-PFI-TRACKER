@@ -1818,8 +1818,13 @@ def step_normalize():
          "Names of the OECD-DAC sector codes, grouped into the tracker's ten sectors.", [], "Public domain (IATI codelists)", "Reference"),
         ("map", "Base map and software", "Natural Earth (via world-atlas), globe.gl, topojson-client", "https://github.com/topojson/world-atlas", "Downloaded once and embedded",
          "Country shapes (Natural Earth, public domain; Crimea redrawn as part of Ukraine), the 3D globe and the shape decoder (MIT and ISC licences).", [], "Public domain / MIT / ISC", "Map and software"),
-        ("fts", "EU Financial Transparency System", "European Commission", "https://ec.europa.eu/budget/financial-transparency-system/index.html", "Yearly downloads (not yet used)",
-         "Who receives EU budget money each year, including AFD, GIZ and Expertise France as implementers: the best cross-check for EU funds implemented by member-state agencies.", [], "European Commission reuse policy", "Recommended next"),
+        ("fts", "EU Financial Transparency System", "European Commission", "https://ec.europa.eu/budget/financial-transparency-system/index.html", "Yearly downloads, used as a cross-check (2021-2024)",
+         "Who receives EU-budget money for actions in the Franc Zone (EUR 549m in 2021, 1,058m in 2022, 1,187m in 2023, 758m in 2024, Franc Zone shares). "
+         "Cross-check of EU funds implemented by member-state agencies, 2021-2024: AFD 121m, GIZ 94m, Enabel 74m, LuxDev 47m, Expertise France 37m in the FTS, "
+         "against AFD 124m, GIZ 117m, Enabel 106m, LuxDev 41m, Expertise France 72m of Commission-channel deals in this tracker. Same order of magnitude; "
+         "years differ because the FTS dates the EU's agreement with the agency, and the 2024 file does not yet show these agencies. "
+         "The FTS names implementers this tracker lacks: FIIAPP (EUR 24m), AICS (EUR 20m against 4m here) and AECID (EUR 6m). "
+         "Outside its scope: the European Development Fund (most EU aid before 2021) and the EU Trust Fund for Africa.", [], "European Commission reuse policy", "Reference"),
         ("pwyf", "DFI Transparency Index 2025", "Publish What You Fund", "https://www.publishwhatyoufund.org/dfi-index/", "Reference (scores entered by hand)",
          "How openly each assessed institution discloses (score out of 100), shown beside the institution in the About tab: explains the gaps in this tracker.",
          [], "Public website; reuse with attribution", "Reference"),
@@ -2913,7 +2918,7 @@ function renderAbout() {
     ["Non-EU comparison (Analysis only)", "Never included in European totals.", insts.filter(i => i.type === "Non-EU"), null]];
   document.getElementById("list").innerHTML = `<div class="abt">
     <p>The EU-CFA Public finance tracker maps European public investment in the 14 CFA franc countries of the WAEMU and CEMAC since the 1999 XOF/XAF–euro peg: European development banks and DFIs, promotional banks, export credit agencies, EU institutions and EU-majority or EU-financed multilateral channels, with the Team Europe and national programmes they run. Every deal links to its source record; the Sources tab lists every source, and "About the data" below explains the methods. Africa-wide programmes that name no country, such as Denmark's IFU Africa Facility (DKK 350m, 2025–2030), are not shown in the Programmes view.</p>
-    <h2 style="margin:14px 0 2px;font-size:16px">All actors</h2><p>By category, in alphabetical order. "Transparency" is the institution's score in Publish What You Fund's DFI Transparency Index 2025 (out of 100; most transparent assessed institution: 60.3). It helps explain gaps: the less an institution discloses, the less this tracker can record.</p>` +
+    <h2 style="margin:14px 0 2px;font-size:16px">All actors</h2><p>By category, in alphabetical order. "Transparency" is the institution's score in Publish What You Fund's DFI Transparency Index 2025 (out of 100). It helps explain gaps: the less an institution discloses, the less this tracker can record.</p>` +
     cats.filter(c => c[2].length).map(([t, note, items, extra]) => `<h3>${esc(t)} (${items.length})</h3>${note ? `<p>${esc(note)}</p>` : ""}${list(items, extra)}`).join("") + `</div>`;
 }
 
