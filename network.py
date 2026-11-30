@@ -775,6 +775,14 @@ Object.keys(TYPEVAR).forEach(t => chip(TYPELABEL[t], css(TYPEVAR[t]), true, () =
 const minWrap = document.createElement("label"); minWrap.className = "ctl";
 minWrap.innerHTML = `Since <select id="since"><option value="0" selected>All years (1999 onward)</option>${Array.from({length: new Date().getFullYear() - 1998}, (_, i) => 1999 + i).map(y => `<option value="${y}">${y}</option>`).join("")}</select>`;
 lay.append(minWrap); $("#since").onchange = e => { SINCE = +e.target.value; buildGraph(); refreshPanel(); };
+const payWrap = document.createElement("label"); payWrap.className = "ctl";
+payWrap.innerHTML = `Contractors <select id="cpay"><option value="all" selected>All contracts</option><option value="eu">Paid with European public money</option><option value="other">Paid with other funds</option></select>`;
+lay.append(payWrap);
+$("#cpay").onchange = e => {
+  CPAY = e.target.value;
+  if (CPAY !== "all" && !layers.contractor) { layers.contractor = true; setChip("l:contractor", true); }   // choosing a type shows the contractors
+  buildGraph(); refreshPanel();
+};
 // the right-hand panel always shows the chosen period: an actor's figures are recalculated, a deal stays as it is
 function refreshPanel() {
   if (dealFocus) return;                                   // a deal's own amount does not depend on the period
@@ -935,12 +943,13 @@ function visibleNode(n) {
   return layers[n.k];
 }
 // ---------- "Since": the network recalculated from the deals and contracts of the chosen period
-let SINCE = 0;
+let SINCE = 0, CPAY = "all";      // CPAY: which contracts the contractors are drawn from
+const cpayOk = c => CPAY === "all" || (CPAY === "eu" ? !!c.eu : !c.eu);
 const ALL_LINKS = D.links.slice(), ORIG_V = Object.fromEntries(D.nodes.map(n => [n.id, n.v]));
 const xkey = g => "x:" + g.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
 const dealOk = d => !SINCE || (d.y && +d.y >= SINCE);
 function derive() {
-  if (!SINCE) return {links: ALL_LINKS, v: ORIG_V, inst: null};
+  if (!SINCE && CPAY === "all") return {links: ALL_LINKS, v: ORIG_V, inst: null};
   const L = new Map(), V = {}, inst = new Set();
   const add = (s, t, v) => { const k = s + "|" + t, o = L.get(k) || {s, t, v: 0, n: 0}; o.v += v; o.n++; L.set(k, o); };
   const addV = (id, v) => { V[id] = (V[id] || 0) + v; };
@@ -954,13 +963,14 @@ function derive() {
   inst.forEach(i => { const ms = (D.inst[i] || {}).ms, owner = (ms === "WBTF" || ms === "INT") ? "EU" : ms, f = ms === "INT" ? D.ebrd.share : 1, v = (V["i:" + i] || 0) * f;
     add("m:" + owner, "i:" + i, v); addV("m:" + owner, v); });
   for (const c of (D.contracts || [])) {
-    const yr = +String(c.d || "").slice(0, 4); if (!yr || yr < SINCE) continue;
+    const yr = +String(c.d || "").slice(0, 4); if (SINCE && (!yr || yr < SINCE)) continue;
+    if (!cpayOk(c)) continue;
     for (const [g, m] of (c.g || [])) { const x = xkey(g), val = c.v / (c.parts || 1); addV(x, val); if (c.eu && c.payer) add("i:" + c.payer, x, val); add(x, "c:" + c.c, val); if (!c.eu) { const o = L.get(x + "|c:" + c.c); o.others = (o.others || 0) + val; } if (!L.has("m:" + m + "|" + x)) L.set("m:" + m + "|" + x, {s: "m:" + m, t: x, v: 0, n: 1}); }
   }
   // links without amounts stay: frameworks, agencies' member states, EBRD co-financing (if the EBRD has deals in the period)
   ALL_LINKS.filter(l => l.s.startsWith("f:") || l.t.startsWith("f:") || (l.s.startsWith("m:") && l.t.startsWith("a:")) || (l.co && inst.has("ebrd")))
     .forEach(l => { if (!L.has(l.s + "|" + l.t)) L.set(l.s + "|" + l.t, Object.assign({}, l)); });
-  return {links: [...L.values()], v: V, inst};
+  return {links: [...L.values()], v: V, inst: SINCE ? inst : null};
 }
 function csecNow(cc) {
   if (!SINCE) return D.csec[cc] || {};
@@ -1120,7 +1130,8 @@ function revealNode(id, keepPanel) {
   let changed = false;
   if (n.k === "institution" && !typeOn[n.t]) { typeOn[n.t] = true; setChip("t:" + n.t, true); changed = true; }
   if (["agency", "contractor", "sector", "framework"].includes(n.k) && !layers[n.k]) { layers[n.k] = true; setChip("l:" + n.k, true); changed = true; }
-  if (SINCE && !n.v && n.k !== "memberstate") { SINCE = 0; $("#since").value = "0"; changed = true; }   // not active in the chosen period: show all years
+  if (SINCE && !n.v && n.k !== "memberstate") { SINCE = 0; $("#since").value = "0"; changed = true; }
+  if (n.k === "contractor" && CPAY !== "all" && !(D.contracts || []).some(c => cpayOk(c) && (c.g || []).some(([g]) => xkey(g) === id))) { CPAY = "all"; $("#cpay").value = "all"; changed = true; }   // not active in the chosen period: show all years
   if (changed) buildGraph();
   selected = id;
   if (!keepPanel) panel(nodeById[id] || n);
