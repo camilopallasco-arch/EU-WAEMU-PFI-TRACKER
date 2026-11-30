@@ -287,9 +287,11 @@ if cpath.exists():
     flagged_n = sum(1 for c in contracts if c["flag"])
     if flagged_n:
         warnings.append(f"AFD contract list: {flagged_n} amount(s) in the 'thousand euro' column were read as euros (studies or technical assistance entered in euros, or values above 100,000); each is flagged in the contractor's panel.")
+import urllib.parse
+AFD_TABLE = "https://opendata.afd.fr/explore/dataset/liste-des-marches-finances-par-lafd-avec-la-participation-financiere-de-lunion-e/table/"
 for c in contracts:   # AFD's own contract list: every contract is paid with European public money
     c.update({"paid": "European public money: AFD-financed contract (with EU financial participation)", "payer": "afd", "eu": True,
-              "src": "https://opendata.afd.fr/explore/dataset/liste-des-marches-finances-par-lafd-avec-la-participation-fi/"})
+              "src": AFD_TABLE + "?q=" + urllib.parse.quote(c["f"])})   # AFD's table, filtered on the contract holder
 
 # European firms found by the procurement scraper (national portals and World Bank awards), each with who paid:
 # European public money, or a national budget / World Bank credit (not European public money, shown apart)
@@ -333,6 +335,18 @@ for fname in ("relevant_for_review.csv", "context_european_firms.csv"):
                           "src": r.get("source_page") or r.get("pdf_url") or "", "amt_txt": "" if v or not amt else f"{amt} {cur}"})
         scraped += 1
 print(f"{scraped} contracts won by European firms read from the procurement scraper")
+_kinds = {}
+for c in contracts:
+    u = c.get("src") or ""
+    if u.startswith("http"):
+        _kinds.setdefault(u.split("?")[0].rsplit("/", 2)[0] if "procurement-detail" in u else u.split("?")[0], u)
+for base, u in _kinds.items():
+    try:
+        _code = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=40).status
+    except Exception as e:
+        _code = getattr(e, "code", None) or str(e)[:40]
+    if _code != 200:
+        warnings.append(f"Contractor source links: {base} did not answer normally ({_code}); its contracts' source links may be broken.")
 
 # contractor nodes: one per firm, linked to the institution that paid (only when it is European public money),
 # to the country of the contract and to the firm's member state
@@ -776,13 +790,28 @@ const minWrap = document.createElement("label"); minWrap.className = "ctl";
 minWrap.innerHTML = `Since <select id="since"><option value="0" selected>All years (1999 onward)</option>${Array.from({length: new Date().getFullYear() - 1998}, (_, i) => 1999 + i).map(y => `<option value="${y}">${y}</option>`).join("")}</select>`;
 lay.append(minWrap); $("#since").onchange = e => { SINCE = +e.target.value; buildGraph(); refreshPanel(); };
 const payWrap = document.createElement("label"); payWrap.className = "ctl";
-payWrap.innerHTML = `Contractors <select id="cpay"><option value="all" selected>All contracts</option><option value="eu">Paid with European public money</option><option value="other">Paid with other funds</option></select>`;
+payWrap.innerHTML = `Contractors <select id="cpay"><option value="none" selected>None</option><option value="all">All contracts</option><option value="eu">Paid with European public money</option><option value="other">Paid with other funds</option></select>`;
 lay.append(payWrap);
 $("#cpay").onchange = e => {
-  CPAY = e.target.value;
-  if (CPAY !== "all" && !layers.contractor) { layers.contractor = true; setChip("l:contractor", true); }   // choosing a type shows the contractors
+  const v = e.target.value;
+  if (v === "none") { CPAY = "all"; layers.contractor = false; setChip("l:contractor", false); }   // hide the contractors
+  else { CPAY = v; if (!layers.contractor) { layers.contractor = true; setChip("l:contractor", true); } }
   buildGraph(); refreshPanel();
 };
+// the Contractors button and this menu stay in step
+document.querySelector('#layers .chip[data-key="l:contractor"]').addEventListener("click", () => setTimeout(() => {
+  if (!layers.contractor) $("#cpay").value = "none"; else if ($("#cpay").value === "none") $("#cpay").value = CPAY;
+}, 0));
+// number of contractors behind each choice, for the chosen period
+function updateCpayCounts() {
+  const sets = {all: new Set(), eu: new Set(), other: new Set()};
+  for (const c of (D.contracts || [])) {
+    const yr = +String(c.d || "").slice(0, 4); if (SINCE && (!yr || yr < SINCE)) continue;
+    for (const [g] of (c.g || [])) { const x = xkey(g); sets.all.add(x); sets[c.eu ? "eu" : "other"].add(x); }
+  }
+  const L = {all: "All contracts", eu: "Paid with European public money", other: "Paid with other funds"};
+  document.querySelectorAll("#cpay option").forEach(o => { if (sets[o.value]) o.textContent = `${L[o.value]} (${sets[o.value].size})`; });
+}
 // the right-hand panel always shows the chosen period: an actor's figures are recalculated, a deal stays as it is
 function refreshPanel() {
   if (dealFocus) return;                                   // a deal's own amount does not depend on the period
@@ -977,6 +1006,7 @@ function csecNow(cc) {
   const m = {}; D.deals.filter(d => dealOk(d) && d.s && d.c.includes(cc)).forEach(d => { m[d.s] = (m[d.s] || 0) + d.v / Math.max(1, d.c.length); }); return m;
 }
 function buildGraph() {
+  updateCpayCounts();
   const der = derive();
   D.links = der.links; D.nodes.forEach(n => { n.v = der.v[n.id] || 0; });   // panels read the current period
   const ns = D.nodes.filter(visibleNode).filter(n => !(der.inst && n.k === "institution" && !der.inst.has(n.id.slice(2)))).map(n => Object.assign({}, n));
