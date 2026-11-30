@@ -220,7 +220,7 @@ const lay = $("#layers");
 function chip(label, color, on, fn, key) { const b = document.createElement("button"); b.className = "chip"; if (key) b.dataset.key = key; b.setAttribute("aria-pressed", on);
   b.innerHTML = `<span class="sw" style="background:${color}"></span>${label}`; b.onclick = () => { fn(); b.setAttribute("aria-pressed", b.getAttribute("aria-pressed") !== "true"); }; lay.append(b); }
 Object.keys(TYPEVAR).forEach(t => chip(TYPELABEL[t], css(TYPEVAR[t]), true, () => { typeOn[t] = !typeOn[t]; buildGraph(); }, "t:" + t));
-[["memberstate","Member states"],["agency","Implementing agencies"],["contractor","Contractors"],["sector","Sectors"],["framework","Frameworks"]].forEach(([k,l]) =>
+[["memberstate","Member states"],["agency","Implementing agencies"],["sector","Sectors"],["framework","Frameworks"]].forEach(([k,l]) =>
   chip(l, KIND[k].c(), layers[k], () => { layers[k] = !layers[k]; buildGraph(); }, "l:" + k));
 const minWrap = document.createElement("label"); minWrap.className = "ctl";
 minWrap.innerHTML = `Since <select id="since"><option value="0" selected>All years (1999 onward)</option>${Array.from({length: new Date().getFullYear() - 1998}, (_, i) => 1999 + i).map(y => `<option value="${y}">${y}</option>`).join("")}</select>`;
@@ -234,10 +234,6 @@ $("#cpay").onchange = e => {
   else { CPAY = v; if (!layers.contractor) { layers.contractor = true; setChip("l:contractor", true); } }
   buildGraph(); refreshPanel();
 };
-// the Contractors button and this menu stay in step
-document.querySelector('#layers .chip[data-key="l:contractor"]').addEventListener("click", () => setTimeout(() => {
-  if (!layers.contractor) $("#cpay").value = "none"; else if ($("#cpay").value === "none") $("#cpay").value = CPAY;
-}, 0));
 // number of contractors behind each choice, for the chosen period
 function updateCpayCounts() {
   const sets = {all: new Set(), eu: new Set(), other: new Set()};
@@ -597,7 +593,8 @@ function revealNode(id, keepPanel) {
   if (n.k === "institution" && !typeOn[n.t]) { typeOn[n.t] = true; setChip("t:" + n.t, true); changed = true; }
   if (["agency", "contractor", "sector", "framework"].includes(n.k) && !layers[n.k]) { layers[n.k] = true; setChip("l:" + n.k, true); changed = true; }
   if (SINCE && !n.v && n.k !== "memberstate") { SINCE = 0; $("#since").value = "0"; changed = true; }
-  if (n.k === "contractor" && CPAY !== "all" && !(D.contracts || []).some(c => cpayOk(c) && (c.g || []).some(([g]) => xkey(g) === id))) { CPAY = "all"; $("#cpay").value = "all"; changed = true; }   // not active in the chosen period: show all years
+  if (n.k === "contractor" && CPAY !== "all" && !(D.contracts || []).some(c => cpayOk(c) && (c.g || []).some(([g]) => xkey(g) === id))) { CPAY = "all"; changed = true; }
+  if (n.k === "contractor") $("#cpay").value = CPAY;   // the menu shows what is now on the network   // not active in the chosen period: show all years
   if (changed) buildGraph();
   selected = id;
   if (!keepPanel) panel(nodeById[id] || n);
