@@ -156,7 +156,7 @@ svg text{font-family:var(--sans)}
     <aside id="netpanel"></aside>
   </section>
   <section class="view" id="v-ovl" hidden>
-    <div class="stage"><div class="tools"><label class="ctl">Measure <select id="ovm"><option value="jac" selected>Overlap %</option><option value="co">Co-financed projects</option></select></label><label class="ctl">Institutions shown <select id="ovn"><option>12</option><option>18</option><option selected>24</option></select></label>
+    <div class="stage"><div class="tools"><label class="ctl">Measure <select id="ovm"><option value="jac" selected>Overlap %</option><option value="co">Co-financed projects</option></select></label><label class="ctl">Order <select id="ovo"><option value="avg" selected>Average overlap (highest first)</option><option value="size">Size (largest first)</option></select></label><label class="ctl">Institutions shown <select id="ovn"><option>12</option><option>18</option><option selected>24</option></select></label>
       </div><div class="matrix" id="matrix"></div></div>
     <aside id="ovlpanel"></aside>
   </section>
@@ -629,14 +629,21 @@ function runSearch() {
 
 // ---------- OVERLAP
 function drawMatrix() {
-  const n = +$("#ovn").value, ids = D.top.slice(0, n), jac = $("#ovm").value === "jac", M = jac ? D.mjac : D.mco;
+  const n = +$("#ovn").value, jac = $("#ovm").value === "jac", M0 = jac ? D.mjac : D.mco;
+  const pos = Object.fromEntries(D.top.map((id, k) => [id, k])), val = (a, b) => M0[pos[a]][pos[b]];
+  let ids = D.top.slice(0, n);                                      // the n largest institutions
+  const avg = Object.fromEntries(ids.map(a => [a, ids.filter(b => b !== a).reduce((t, b) => t + val(a, b), 0) / Math.max(1, ids.length - 1)]));
+  if ($("#ovo").value === "avg") ids = ids.slice().sort((a, b) => avg[b] - avg[a] || pos[a] - pos[b]);   // most overlapping first
+  const M = ids.map(a => ids.map(b => val(a, b)));
   const max = Math.max(1, ...ids.flatMap((a, i) => ids.map((b, j) => i === j ? 0 : M[i][j])));
   const col = v => `rgba(64,232,255,${(0.1 + 0.9 * (v / max)).toFixed(3)})`;
   let h = `<p class="hint" style="max-width:760px;margin:0 0 10px">${jac
     ? "Overlap %: of all the country–sector combinations where at least one of the two institutions is active, the share where both are. 0% = never in the same place on the same topic; 100% = always."
-    : "Co-financed projects: the number of projects both institutions finance, found by matching their deal titles in the same country (evidence in the panel)."}</p>`;
+    : "Co-financed projects: the number of projects both institutions finance, found by matching their deal titles in the same country (evidence in the panel)."} ${$("#ovo").value === "avg"
+      ? `Institutions are ordered by their average ${jac ? "overlap" : "number of co-financed projects"} with the other ${ids.length - 1} shown, highest first (hover a name for its average).`
+      : "Institutions are ordered by total euros in the Franc Zone, largest first."}</p>`;
   h += `<table><tr><th></th>${ids.map(b => `<th class="col"><div>${esc(shortName(instName(b)))}</div></th>`).join("")}</tr>`;
-  ids.forEach((a, i) => { h += `<tr><th style="text-align:right">${esc(shortName(instName(a)))}</th>` + ids.map((b, j) => {
+  ids.forEach((a, i) => { h += `<tr><th style="text-align:right" title="${esc(instName(a))}: average ${jac ? "overlap " + avg[a].toFixed(1) + "%" : avg[a].toFixed(1) + " co-financed projects"} with the other ${ids.length - 1} institutions shown">${esc(shortName(instName(a)))}</th>` + ids.map((b, j) => {
       const v = M[i][j];
       if (i === j) return `<td class="diag" style="background:${css(TYPEVAR[(D.inst[a] || {}).t] || "--t-dfi")};color:#000" title="${esc(instName(a))}">●</td>`;
       const pn = D.pairn[a + "|" + b] || [0, 0];
@@ -654,6 +661,7 @@ function drawMatrix() {
   $("#matrix").querySelectorAll("td[data-a]").forEach(td => td.onclick = () => pairPanel(td.dataset.a, td.dataset.b));
 }
 $("#ovm").onchange = drawMatrix;
+$("#ovo").onchange = drawMatrix;
 $("#ovn").onchange = drawMatrix;
 function pairPanel(a, b) {
   const key = D.pairs[a + "|" + b] ? a + "|" + b : b + "|" + a, rows = D.pairs[key] || [], flip = key !== a + "|" + b;
