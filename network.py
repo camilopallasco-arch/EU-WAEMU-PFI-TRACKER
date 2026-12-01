@@ -734,7 +734,7 @@ svg text{font-family:var(--sans)}
     <aside id="netpanel"></aside>
   </section>
   <section class="view" id="v-ovl" hidden>
-    <div class="stage"><div class="tools"><label class="ctl">Measure <select id="ovm"><option value="jac" selected>Overlap %</option><option value="co">Co-financed projects</option></select></label><label class="ctl">Institutions shown <select id="ovn"><option>12</option><option selected>18</option><option>24</option></select></label>
+    <div class="stage"><div class="tools"><label class="ctl">Measure <select id="ovm"><option value="jac" selected>Overlap %</option><option value="co">Co-financed projects</option></select></label><label class="ctl">Institutions shown <select id="ovn"><option>12</option><option>18</option><option selected>24</option></select></label>
       </div><div class="matrix" id="matrix"></div></div>
     <aside id="ovlpanel"></aside>
   </section>
@@ -1208,6 +1208,13 @@ function drawMatrix() {
                       : `${shortName(instName(a))} and ${shortName(instName(b))}: ${v} co-financed project${v === 1 ? "" : "s"}`;
       return `<td data-a="${a}" data-b="${b}" style="background:${v ? col(v) : "transparent"}" title="${esc(tip)}">${v ? v : ""}</td>`; }).join("") + "</tr>"; });
   $("#matrix").innerHTML = h + "</table>";
+  // size the squares so the matrix fills the space left by the labels and the explanation
+  const box = $("#matrix"), tab = box.querySelector("table"), rowLab = tab.querySelector("tr:nth-child(2) th"), colLab = tab.querySelector("th.col");
+  const note = box.querySelector(".hint"), cs = getComputedStyle(box);
+  const avW = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - (rowLab ? rowLab.offsetWidth : 200) - 4;
+  const avH = box.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - (colLab ? colLab.offsetHeight : 150) - (note ? note.offsetHeight + 12 : 0) - 4;
+  const cw = Math.max(22, Math.floor(avW / ids.length)), ch = Math.max(20, Math.floor(avH / ids.length));   // cells fill the width and the height
+  box.querySelectorAll("td").forEach(td => { td.style.width = td.style.minWidth = cw + "px"; td.style.height = ch + "px"; td.style.fontSize = Math.min(15, Math.max(9.5, Math.min(cw, ch) * 0.36)) + "px"; });
   $("#matrix").querySelectorAll("td[data-a]").forEach(td => td.onclick = () => pairPanel(td.dataset.a, td.dataset.b));
 }
 $("#ovm").onchange = drawMatrix;
@@ -1388,7 +1395,7 @@ $("#about").innerHTML = `<h2>About this tracker</h2>
   <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + transparencySection() + actorDirectory();
 
 buildGraph();
-addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(buildGraph, 300); });
+addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(() => { buildGraph(); if (!$("#v-ovl").hidden) drawMatrix(); }, 300); });
 })();
 </script>
 </body>
