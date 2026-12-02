@@ -86,7 +86,7 @@ for a in T["allocations"]:
         continue
     d = deals.setdefault(inv["investment_id"], {"id": inv["investment_id"], "i": inv["institution_id"], "t": inv["title"][:160],
                                                 "y": inv.get("year") or "", "n": inv.get("instrument", ""), "s": inv.get("sector_broad", ""),
-                                                "u": inv.get("source_url", ""), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "v": 0.0, "c": [], "e": False})
+                                                "u": inv.get("source_url", ""), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "gu": inv.get("efsd_guarantee", ""), "v": 0.0, "c": [], "e": False})
     d["v"] += a.get("amount_attributed_eur") or 0
     d["c"].append(a["country"])
     if a.get("attribution_method") == "equal_split_estimate":
@@ -1075,7 +1075,7 @@ function highlight() {
 svg.on("click", e => { if (e.target === svg.node()) { selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; if (had) buildGraph(); highlight(); netIntro(); } });
 function bars(items, color) { const max = Math.max(1, ...items.map(x => x[1]));
   return items.map(([l, v]) => `<div class="bar"><span>${esc(l)}</span><span class="track"><i style="width:${(100 * v / max).toFixed(1)}%;background:${color}"></i></span><span class="val">${fmt(v)}</span></div>`).join(""); }
-function dealList(ds, n = 12) { return ds.filter(dealOk).sort((a, b) => b.v - a.v).slice(0, n).map(d => `<div class="deal">${esc(d.t)}<div class="meta">${esc(shortName(instName(d.i)))}, ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? ", " + esc(d.y) : ", no date"}, ${esc(d.n)} · <span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.e ? " (estimated share)" : ""} <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join(""); }
+function dealList(ds, n = 12) { return ds.filter(dealOk).sort((a, b) => b.v - a.v).slice(0, n).map(d => `<div class="deal">${esc(d.t)}<div class="meta">${esc(shortName(instName(d.i)))}, ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? ", " + esc(d.y) : ", no date"}, ${esc(d.n)} · <span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.e ? " (estimated share)" : ""}${d.gu ? ` · <span style="color:var(--t-eu)" title="${esc(d.gu)}">EU EFSD+ guarantee</span>` : ""} <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join(""); }
 function panel(n) {
   const id = n.id.slice(2), p = $("#netpanel");
   const nb = D.links.filter(l => l.s === n.id || l.t === n.id).map(l => [nodeById[l.s === n.id ? l.t : l.s], l]).filter(x => x[0]);
@@ -1167,6 +1167,7 @@ function revealNode(id, keepPanel) {
 function dealPanel(d) {
   $("#netpanel").innerHTML = `<h2>${esc(d.t)}</h2><div class="meta">Deal · ${esc(instName(d.i))}</div><div class="big">${fmt(d.v)}</div>
     <div class="hint">${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")} · ${d.y ? esc(d.y) : "no date"} · ${esc(d.n)}${d.s ? " · " + esc(d.s) : ""}${d.e ? " · estimated share" : ""}</div>
+    ${d.gu ? `<h3>EU guarantee</h3><p class="hint">Covered by an ${esc(d.gu)}. The EU covers part of the risk; the amount shown is the institution's own investment, not additional EU money.</p>` : ""}
     ${d.eu && Object.keys(d.eu).length ? `<h3>EU or member-state money named</h3>` + [...new Set(Object.values(d.eu))].slice(0, 2).map(q => `<div class="meta">“${esc(q)}”</div>`).join("") : ""}
     <p><a href="${esc(d.u)}" target="_blank" rel="noopener" style="color:var(--accent)">Source record</a></p>
     <p class="hint">On the network, the institution and the country${d.c.length === 1 ? "" : "s"} of this deal are lit up. Click empty space to clear.</p>`;
