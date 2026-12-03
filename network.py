@@ -656,6 +656,22 @@ svg text{font-family:var(--sans)}
 .tip{position:fixed;z-index:20;pointer-events:none;background:var(--panel2);border:1px solid var(--line-hi);padding:7px 9px;font-size:12.5px;max-width:300px;box-shadow:0 0 18px rgba(64,232,255,.12)}
 .tip b{color:var(--accent)}
 .deal{border-top:1px solid var(--line);padding:8px 0;font-size:13px}
+.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:12px;margin:0 0 10px;color:var(--dim)}
+.crumbs button{appearance:none;border:1px solid var(--line-hi);background:transparent;color:var(--accent);font:500 12px var(--sans);padding:3px 7px;cursor:pointer}
+.crumbs button:hover{background:rgba(64,232,255,.08)}
+.crumbs .todo{border:1px dashed var(--line);padding:3px 7px;color:var(--dim)}
+.crumbs .sep{color:var(--dim)}
+.step{margin:12px 0 6px;font:600 11px var(--mono);color:var(--accent);text-transform:uppercase;letter-spacing:.06em}
+.gochips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
+.gochips button{appearance:none;border:1px solid var(--line-hi);background:rgba(4,12,17,.6);color:var(--ink);font:500 12px var(--sans);padding:4px 8px;cursor:pointer}
+.gochips button:hover,.gochips button:focus{border-color:var(--accent);outline:none}
+.gochips .amt{color:var(--muted);margin-left:4px}
+.xlbtn{appearance:none;border:1px solid var(--accent);background:rgba(64,232,255,.1);color:var(--accent);font:600 13px var(--sans);padding:8px 12px;cursor:pointer;margin:10px 0 4px;display:inline-flex;gap:8px;align-items:center}
+.xlbtn:hover,.xlbtn:focus{background:rgba(64,232,255,.2);outline:none}
+details.more{border-top:1px solid var(--line);padding:6px 0}
+details.more summary{cursor:pointer;font:600 13px var(--sans);color:var(--ink);padding:4px 0}
+details.more summary .meta{font-weight:400;margin-left:6px}
+details.more label.shownet{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);margin:4px 0 6px;cursor:pointer}
 .deal a{color:var(--accent)}
 .meta{color:var(--muted);font-size:12px}
 .amt{font:500 12px var(--mono);color:var(--ink)}
@@ -811,7 +827,8 @@ function updateCpayCounts() {
 // the right-hand panel always shows the chosen period: an actor's figures are recalculated, a deal stays as it is
 function refreshPanel() {
   if (dealFocus) return;                                   // a deal's own amount does not depend on the period
-  if (selected && nodeById[selected]) panel(nodeById[selected]); else netIntro();
+  if (PATH.inst && PATH.country && selected === PATH.country) { const x = drillData(); pathFocus = {inst: PATH.inst, keep: drillKeep(x)}; drillPanel(x); return; }
+  if (selected && nodeById[selected]) showPanel(nodeById[selected]); else netIntro();
 }
 $("#netlegend").innerHTML = Object.entries(KIND).map(([k,v]) => `<span><i class="sw" style="background:${k === "country" ? css("--waemu") : v.c()}"></i>${v.label}</span>`).join("") +
   (USE3D ? `<span>Drag to rotate, scroll to zoom, hover to light up an actor, click for details. Grey lines: amount not published. Sand lines: contracts paid by national budgets or World Bank credits, not European public money.</span>` : `<span>Size and line width follow euros. Drag a dot to pin it, double-click to release.</span>`);
@@ -889,7 +906,7 @@ function render3D(nodes, ls, rn, labelled) {
       .linkDirectionalParticles(l => (!reduce && hotLinks.has(l)) ? 3 : 0).linkDirectionalParticleWidth(1.8).linkDirectionalParticleSpeed(0.007)
       .onNodeHover(n => { el.style.cursor = n ? "pointer" : "grab"; setHover(n); })
       .onNodeClick(n => clickNode(n))
-      .onBackgroundClick(() => { selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; setHover(null); if (had) buildGraph(); netIntro(); })
+      .onBackgroundClick(() => { resetPath(); selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; setHover(null); if (had) buildGraph(); netIntro(); })
       .d3Force("shell", shellForce).d3VelocityDecay(0.35).cooldownTicks(reduce ? 0 : 300);
     G3.d3Force("charge").strength(-260).distanceMax(300);
     G3.d3Force("link").distance(120).strength(0.004);
@@ -930,14 +947,19 @@ function dealSets(d, links) {
 }
 function setHover(n, sticky) {
   if (!G3) return;
-  if (dealFocus && (!n || (sticky && n.id === "i:" + dealFocus.i))) {
+  const focusOn = !dealFocus && pathFocus && (!n || sticky);
+  if (focusOn) {
+    const g = G3.graphData(), keep = pathFocus.keep;
+    hovered = g.nodes.find(x => x.id === pathFocus.inst) || null; nbrs = keep;
+    hotLinks = new Set(g.links.filter(l => keep.has(l.source.id || l.source) && keep.has(l.target.id || l.target)));
+  } else if (dealFocus && (!n || (sticky && n.id === "i:" + dealFocus.i))) {
     const g = G3.graphData(), ds = dealSets(dealFocus, g.links);
     hovered = g.nodes.find(x => x.id === ds.inst) || null; nbrs = ds.keep; hotLinks = ds.hot;
   } else {
   hovered = n || (selected ? G3.graphData().nodes.find(x => x.id === selected) : null);
   nbrs = new Set(); hotLinks = new Set();
   }
-  if (hovered && !(dealFocus && hovered.id === "i:" + dealFocus.i && (!n || sticky))) { nbrs.add(hovered.id); G3.graphData().links.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === hovered.id || t === hovered.id) { nbrs.add(s); nbrs.add(t); hotLinks.add(l); } }); }
+  if (hovered && !focusOn && !(dealFocus && hovered.id === "i:" + dealFocus.i && (!n || sticky))) { nbrs.add(hovered.id); G3.graphData().links.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === hovered.id || t === hovered.id) { nbrs.add(s); nbrs.add(t); hotLinks.add(l); } }); }
   G3.graphData().nodes.forEach(d => {
     if (!d.__core) return;
     const on = !hovered || nbrs.has(d.id), me = hovered && d.id === hovered.id;
@@ -948,10 +970,221 @@ function setHover(n, sticky) {
   });
   G3.linkWidth(G3.linkWidth()).linkVisibility(G3.linkVisibility()).linkDirectionalParticles(G3.linkDirectionalParticles());
 }
+// ---------- DRILL-DOWN, in this order: (1) a member state or EU institution, (2) one of its institutions (DFI), (3) a beneficiary country.
+// Sectors, contractors and frameworks of that institution in that country appear only when asked for, from the panel.
+let PATH = {ms: null, inst: null, country: null, show: {}, auto: new Set()};
+let pathFocus = null;   // {inst, keep}: the chosen institution and country lit up, nothing else
+const ownerOf = i => { const ms = (D.inst[i] || {}).ms; return "m:" + ((ms === "WBTF" || ms === "INT") ? "EU" : ms); };
+const nodeName = id => (nodeById[id] || {}).l || id.slice(2);
+function leaveDrill() {   // switch off the layers the drill-down switched on
+  pathFocus = null; PATH.show = {};
+  if (!PATH.auto.size) return;
+  PATH.auto.forEach(k => { layers[k] = false; setChip("l:" + k, false); if (k === "contractor") { CPAY = "all"; $("#cpay").value = "none"; } });
+  PATH.auto = new Set(); buildGraph();
+}
+function resetPath() { leaveDrill(); PATH.ms = PATH.inst = PATH.country = null; }
 function clickNode(n) {
-  dealFocus = null;
+  dealFocus = null; n = nodeById[n.id] || n;
+  if (n.k === "memberstate") { leaveDrill(); PATH.ms = n.id; PATH.inst = PATH.country = null; }
+  else if (n.k === "institution") { leaveDrill(); PATH.inst = n.id; PATH.ms = ownerOf(n.id.slice(2)); PATH.country = null; }
+  else if (n.k === "country" && PATH.inst) { PATH.country = n.id; return openDrill(); }
+  else if (n.k === "country") { leaveDrill(); PATH.ms = PATH.inst = null; PATH.country = null; }
+  else pathFocus = null;
   selected = n.id;
-  panel(nodeById[n.id] || n); setHover(n, true);   // highlight and details only: the camera stays where it is
+  showPanel(n);
+  if (USE3D && G3) { const g = G3.graphData().nodes.find(x => x.id === n.id); setHover(g || n, true); } else highlight();   // the camera stays where it is
+}
+function drillData() {
+  const i = PATH.inst.slice(2), cc = PATH.country.slice(2), own = ownerOf(i);
+  const share = d => d.v / Math.max(1, d.c.length);
+  const deals = D.deals.filter(d => d.i === i && d.c.includes(cc) && dealOk(d)).sort((a, b) => share(b) - share(a));
+  const sum = (o, k, v) => { o[k] = o[k] || {n: 0, v: 0}; o[k].n++; o[k].v += v; };
+  const secs = {}, years = {};
+  deals.forEach(d => { sum(secs, d.s || "Sector not recorded", share(d)); sum(years, d.y || "no date", share(d)); });
+  const contracts = (D.contracts || []).filter(c => c.c === cc && c.payer === i && c.eu && (!SINCE || +String(c.d || "").slice(0, 4) >= SINCE))
+    .sort((a, b) => (b.v || 0) - (a.v || 0));
+  const fws = D.nodes.filter(f => f.k === "framework" && D.links.some(l => (l.s === PATH.inst || l.s === own) && l.t === f.id) && D.links.some(l => l.s === f.id && l.t === PATH.country));
+  const cof = D.cofin.filter(c => c.c.includes(cc) && c.m.some(m => m[0] === i));
+  return {i, cc, own, deals, secs, years, contracts, fws, cof, share,
+    total: deals.reduce((t, d) => t + share(d), 0), noAmt: deals.filter(d => !d.v).length};
+}
+function drillKeep(x) {
+  const keep = new Set([PATH.inst, PATH.country, x.own]);
+  if (PATH.show.sector) Object.keys(x.secs).forEach(s => keep.add("s:" + s));
+  if (PATH.show.contractor) x.contracts.forEach(c => (c.g || []).forEach(([g]) => keep.add(xkey(g))));
+  if (PATH.show.framework) x.fws.forEach(f => keep.add(f.id));
+  return keep;
+}
+function openDrill() {
+  dealFocus = null; selected = PATH.country;
+  const x = drillData(); pathFocus = {inst: PATH.inst, keep: drillKeep(x)};
+  drillPanel(x);
+  if (USE3D && G3) setHover(null); else highlight();
+}
+function crumbs() {
+  const b = (id, lab) => `<button data-go="${esc(id)}">${esc(lab)}</button>`, sep = `<span class="sep">›</span>`;
+  return `<div class="crumbs">` +
+    (PATH.ms ? b(PATH.ms, nodeName(PATH.ms)) : `<span class="todo">1 Member state or EU</span>`) + sep +
+    (PATH.inst ? b(PATH.inst, shortName(nodeName(PATH.inst))) : `<span class="todo">2 Institution</span>`) + sep +
+    (PATH.country ? b(PATH.country, nodeName(PATH.country)) : `<span class="todo">3 Beneficiary country</span>`) + `</div>`;
+}
+const goChips = items => `<div class="gochips">` + items.map(([id, lab, v]) => `<button data-go="${esc(id)}">${esc(lab)}${v ? `<span class="amt">${fmt(v)}</span>` : ""}</button>`).join("") + `</div>`;
+// a node's own panel, with the drill-down path on top and the next step at the bottom
+function showPanel(n) {
+  panel(n);
+  const p = $("#netpanel");
+  if (n.k === "memberstate" || n.k === "institution" || (n.k === "country" && !PATH.inst)) p.insertAdjacentHTML("afterbegin", crumbs());
+  if (n.k === "memberstate") {
+    const V = {}; D.deals.filter(dealOk).forEach(d => { if (ownerOf(d.i) === n.id) V[d.i] = (V[d.i] || 0) + d.v; });
+    const ins = Object.keys(D.inst).filter(i => ownerOf(i) === n.id && nodeById["i:" + i]).sort((a, b) => (V[b] || 0) - (V[a] || 0));
+    p.querySelector("h2").insertAdjacentHTML("afterend", `<div class="step">Step 2 · choose an institution</div>` +
+      (ins.length ? goChips(ins.map(i => ["i:" + i, shortName(instName(i)), V[i]])) : `<p class="hint">No institution of its own in the network.</p>`));
+  } else if (n.k === "institution") {
+    const i = n.id.slice(2), V = {};
+    D.deals.filter(d => d.i === i && dealOk(d)).forEach(d => d.c.forEach(c => { V[c] = (V[c] || 0) + d.v / Math.max(1, d.c.length); }));
+    const cs = Object.keys(V).filter(c => nodeById["c:" + c]).sort((a, b) => V[b] - V[a]);
+    p.querySelector(".meta").insertAdjacentHTML("afterend", `<div class="step">Step 3 · choose a beneficiary country</div>` +
+      (cs.length ? goChips(cs.map(c => ["c:" + c, nodeName("c:" + c), V[c]])) + `<p class="hint">Or click the country on the network.</p>` : `<p class="hint">No deal ${SINCE ? "since " + SINCE : "recorded"}.</p>`));
+  } else if (n.k === "country" && !PATH.inst) {
+    p.querySelector(".meta").insertAdjacentHTML("afterend", `<p class="hint">To see one institution's money here, click the institution first (or its member state, then the institution), then this country.</p>`);
+  }
+}
+function drillPanel(x) {
+  x = x || drillData();
+  const inst = nodeById[PATH.inst] || {}, cname = nodeName(PATH.country), iname = shortName(nodeName(PATH.inst));
+  const period = SINCE ? `since ${SINCE} (deals without a date left out)` : "since 1999";
+  const multi = x.deals.filter(d => d.c.length > 1).length;
+  const chk = k => `<label class="shownet"><input type="checkbox" data-show="${k}"${PATH.show[k] ? " checked" : ""}> Show on the network</label>`;
+  const secRows = Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v);
+  let html = crumbs() + `<h2>${esc(iname)} in ${esc(cname)}</h2><div class="meta">${esc(nodeName(PATH.inst))}${inst.t ? " · " + esc(TYPELABEL[inst.t]) : ""}</div>`;
+  if (!x.deals.length) html += `<p class="hint">No deal of ${esc(iname)} in ${esc(cname)} ${period}.</p>`;
+  else html += `<div class="big">${x.total ? fmt(x.total) : "amount not published"}</div>
+    <div class="hint">Commitments in ${esc(cname)} ${period}: ${x.deals.length} deal${x.deals.length === 1 ? "" : "s"}${x.noAmt ? `, ${x.noAmt} without a published amount` : ""}.${multi ? ` ${multi} deal${multi === 1 ? " covers" : "s cover"} several countries: ${esc(cname)} is credited an equal share (estimate).` : ""}</div>`;
+  html += `<button class="xlbtn" id="xldl"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m0 0L4.5 6.5M8 10l3.5-3.5M2 12v3h12v-3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>Download Excel</button>
+    <div class="hint">Deals, sectors, commitments by year, investors, contractors and frameworks, one sheet each.</div>`;
+  html += `<h3>Look further</h3><p class="hint">Open a section to see it; tick "Show on the network" to light it up there too.</p>
+    <details class="more" data-sec="sector"><summary>Sectors<span class="meta">${secRows.length}</span></summary>${chk("sector")}${secRows.length ? bars(secRows.map(([s, o]) => [s, o.v]), css("--k-sec")) : `<p class="hint">None recorded.</p>`}</details>
+    <details class="more" data-sec="contractor"><summary>Contractors paid by ${esc(iname)}<span class="meta">${x.contracts.length}</span></summary>${x.contracts.length ? chk("contractor") + x.contracts.map(c => `<div class="deal">${esc(c.f)}<div class="meta">${esc(c.o || c.p)}${c.d ? ", " + esc(c.d) : ""}</div><div class="meta"><span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners` : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No contract paid by ${esc(iname)} in ${esc(cname)} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).</p>`}</details>
+    <details class="more" data-sec="framework"><summary>Frameworks<span class="meta">${x.fws.length}</span></summary>${x.fws.length ? chk("framework") + x.fws.map(f => `<div class="deal">${esc(f.l)}<div class="meta">${esc(f.fk || "")}${f.src ? ` · <a href="${esc(f.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No framework links ${esc(iname)} (or its member state) to ${esc(cname)}.</p>`}</details>
+    <details class="more"><summary>Other investors<span class="meta">${x.cof.length}</span></summary>${x.cof.length ? x.cof.map(c => `<div class="deal">${[...new Set(c.m.map(m => m[0]))].map(m => esc(shortName(instName(m)))).join(" + ")}<div class="meta">shared words: ${esc(c.w.join(", "))}</div></div>`).join("") + `<p class="hint">Co-financing found by matching deal titles.</p>` : `<p class="hint">No co-financing found by title matching.</p>`}</details>`;
+  html += `<h3>Deals (${x.deals.length})</h3>` + (x.deals.length ? x.deals.map(d => `<div class="deal">${esc(d.t)}<div class="meta">${d.y ? esc(d.y) : "no date"} · ${esc(d.n)}${d.s ? " · " + esc(d.s) : ""}${d.c.length > 1 ? " · also " + d.c.filter(c => c !== x.cc).map(c => esc((D.countries[c] || {}).n || c)).join(", ") : ""}${d.gu ? " · EU EFSD+ guarantee" : ""}</div>
+      <div class="meta"><span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.v && d.c.length > 1 ? ` · ${esc(cname)}'s share ${fmt(x.share(d))} (estimate)` : ""}${d.e ? " · estimated share" : ""} · <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join("") : "");
+  $("#netpanel").innerHTML = html;
+  $("#xldl").onclick = () => downloadDrill(drillData());
+}
+// clicks inside the panel: the path's buttons, the next-step chips and the "show on the network" boxes
+$("#netpanel").addEventListener("click", e => {
+  const b = e.target.closest("[data-go]"); if (!b) return;
+  const id = b.dataset.go, n = nodeById[id]; if (!n) return;
+  if (id === PATH.country && PATH.inst) return openDrill();
+  if (n.k === "institution" && !typeOn[n.t]) { typeOn[n.t] = true; setChip("t:" + n.t, true); buildGraph(); }
+  clickNode(n);
+});
+$("#netpanel").addEventListener("change", e => {
+  const k = e.target.dataset && e.target.dataset.show; if (!k || !PATH.inst || !PATH.country) return;
+  PATH.show[k] = e.target.checked;
+  if (e.target.checked && !layers[k]) { layers[k] = true; setChip("l:" + k, true); PATH.auto.add(k); if (k === "contractor") { CPAY = "eu"; $("#cpay").value = "eu"; } }
+  if (!e.target.checked && PATH.auto.has(k)) { layers[k] = false; setChip("l:" + k, false); PATH.auto.delete(k); if (k === "contractor") { CPAY = "all"; $("#cpay").value = "none"; } }
+  const open = [...document.querySelectorAll("#netpanel details[open]")].map(d => d.dataset.sec);
+  pathFocus = {inst: PATH.inst, keep: drillKeep(drillData())};
+  buildGraph();
+  if (USE3D && G3) setTimeout(() => setHover(null), 80); else highlight();
+  open.forEach(s => { const d = document.querySelector(`#netpanel details[data-sec="${s}"]`); if (d) d.open = true; });
+});
+// ---------- EXCEL: a real .xlsx written in the browser (no library, nothing sent anywhere)
+const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+function crc32(b) { let c = ~0; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8); return (~c) >>> 0; }
+function zipStore(files) {
+  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
+  for (const f of files) {
+    const nm = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data), sz = data.length;
+    const h = new DataView(new ArrayBuffer(30));
+    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(12, 0x21, true);
+    h.setUint32(14, crc, true); h.setUint32(18, sz, true); h.setUint32(22, sz, true); h.setUint16(26, nm.length, true);
+    parts.push(new Uint8Array(h.buffer), nm, data);
+    const c = new DataView(new ArrayBuffer(46));
+    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(14, 0x21, true);
+    c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
+    central.push(new Uint8Array(c.buffer), nm);
+    off += 30 + nm.length + sz;
+  }
+  const csz = central.reduce((t, a) => t + a.length, 0), e = new DataView(new ArrayBuffer(22));
+  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csz, true); e.setUint32(16, off, true);
+  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
+}
+const xesc = v => String(v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+const colL = i => { let s = ""; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - 1 - m) / 26; } return s; };
+function sheetXml(rows, widths) {
+  const cols = `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols>`;
+  const body = rows.map((r, ri) => `<row r="${ri + 1}">` + r.map((v, ci) => {
+    if (v === null || v === undefined || v === "") return "";
+    const ref = colL(ci) + (ri + 1);
+    if (typeof v === "number" && isFinite(v)) return `<c r="${ref}" s="${ri === 0 ? 1 : 2}"><v>${Math.round(v)}</v></c>`;
+    return `<c r="${ref}" t="inlineStr"${ri === 0 ? ' s="1"' : ""}><is><t xml:space="preserve">${xesc(v)}</t></is></c>`;
+  }).join("") + `</row>`).join("");
+  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${cols}<sheetData>${body}</sheetData></worksheet>`;
+}
+function xlsxBlob(sheets) {
+  const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const files = [
+    {name: "[Content_Types].xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`},
+    {name: "_rels/.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
+    {name: "xl/workbook.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook ${NS} ${R}><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`},
+    {name: "xl/_rels/workbook.xml.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`},
+    {name: "xl/styles.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet ${NS}><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`},
+    ...sheets.map((s, i) => ({name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(s.rows, s.widths)}))
+  ];
+  return zipStore(files);
+}
+function drillSheets(x) {
+  const iname = nodeName(PATH.inst), cname = nodeName(PATH.country), inst = D.inst[x.i] || {};
+  const cn = c => (D.countries[c] || {}).n || c, NP = "amount not published";
+  const period = SINCE ? `${SINCE} onward (deals without a date left out)` : "1999 onward (all years)";
+  const gu = x.deals.filter(d => d.gu);
+  const summary = [["Field", "Value"],
+    ["Institution", iname], ["Type", TYPELABEL[inst.t] || inst.t || ""], ["Owner (member state or EU)", nodeName(x.own)],
+    ["Beneficiary country", cname], ["Period", period], ["Deals", x.deals.length], ["Deals without a published amount", x.noAmt],
+    ["Commitments attributed to " + cname + " (EUR)", x.deals.length && x.total ? x.total : NP],
+    ["How amounts are counted", "Committed amounts as published by the source. A deal covering several countries is split equally between them; that share is an estimate and is flagged in the Deals sheet."],
+    ["Deals covered by an EU EFSD+ guarantee", gu.length],
+    ["Contracts paid by this institution in " + cname, x.contracts.length],
+    ["Frameworks linking the two", x.fws.length],
+    ["Data", "EU-CFA Public Finance Tracker data of " + D.generated],
+    ["Exported", new Date().toISOString().slice(0, 10)]].concat(D.site ? [["Tracker", D.site]] : []);
+  const deals = [["Title", "Year", "Sector", "Type of finance", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "EU guarantee", "EU or member-state money named", "Source"]]
+    .concat(x.deals.map(d => [d.t, d.y || "no date", d.s || "", d.n || "", d.v ? d.v : NP, d.v ? x.share(d) : "",
+      d.c.length > 1 ? "yes: split equally between " + d.c.length + " countries" : d.e ? "yes: estimated share in the source" : "no",
+      d.c.map(cn).join(", "), d.gu || "", d.eu ? Object.keys(d.eu).map(instName).join(", ") : "", d.u || ""]));
+  const secs = [["Sector", "Deals", "Commitments credited (EUR)", "Share of total (%)"]]
+    .concat(Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v).map(([s, o]) => [s, o.n, o.v || NP, x.total ? Math.round(1000 * o.v / x.total) / 10 + "" : ""]));
+  const years = [["Year", "Deals", "Commitments credited (EUR)"]]
+    .concat(Object.entries(x.years).sort((a, b) => String(a[0]).localeCompare(String(b[0]))).map(([y, o]) => [y, o.n, o.v || NP]));
+  const inv = [["Role", "Actor", "Deal or project", "Amount (EUR)", "Note", "Source"],
+    ["Lead institution", iname, x.deals.length + " deals", x.total || NP, "Commitments credited to " + cname, ""],
+    ["Owner", nodeName(x.own), "", "", "Member state or EU body that owns or funds the institution", ""]];
+  gu.forEach(d => inv.push(["EU guarantee (EFSD+)", "European Union", d.t, d.v || NP, "Covers part of the risk; not additional EU money", d.u || ""]));
+  x.deals.filter(d => d.eu && Object.keys(d.eu).length).forEach(d => Object.entries(d.eu).forEach(([k, q]) => inv.push(["EU or member-state money named", instName(k), d.t, "", q, d.u || ""])));
+  x.cof.forEach(c => c.m.filter(m => m[0] !== x.i).forEach(m => inv.push(["Co-financier (found by matching titles)", instName(m[0]), m[1], m[3] || NP, "Shared words: " + c.w.join(", ") + (m[2] ? "; year " + m[2] : ""), m[4] || ""])));
+  const con = [["Contract holder", "Member state of the holder", "Object", "Project", "Date", "Contract amount (EUR)", "Partners", "Share credited to this holder (EUR)", "Paid by", "Source"]]
+    .concat(x.contracts.length ? x.contracts.flatMap(c => (c.g && c.g.length ? c.g : [[c.f, c.ms]]).map(([g, m]) => [g, m || "", c.o || "", c.p || c.proj || "", c.d || "",
+      c.v ? c.v : (c.amt_txt || NP), c.parts || 1, c.v ? (c.parts > 1 ? c.v / c.parts : c.v) : "", c.paid || "", c.src || ""]))
+      : [[`No contract paid by ${iname} in ${cname} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).`]]);
+  const fw = [["Framework", "Kind", "Source"]].concat(x.fws.length ? x.fws.map(f => [f.l, f.fk || "", f.src || ""]) : [["None found"]]);
+  return [
+    {name: "Summary", rows: summary, widths: [44, 90]},
+    {name: "Deals", rows: deals, widths: [60, 9, 26, 18, 18, 22, 30, 30, 26, 30, 50]},
+    {name: "Sectors", rows: secs, widths: [36, 8, 24, 16]},
+    {name: "Commitments by year", rows: years, widths: [12, 8, 24]},
+    {name: "Investors", rows: inv, widths: [34, 40, 50, 18, 50, 50]},
+    {name: "Contractors", rows: con, widths: [44, 12, 40, 40, 12, 18, 9, 20, 40, 50]},
+    {name: "Frameworks", rows: fw, widths: [60, 30, 50]}];
+}
+function downloadDrill(x) {
+  const slug = s => s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(xlsxBlob(drillSheets(x)));
+  a.download = `EU-CFA_${slug(shortName(nodeName(PATH.inst)))}_${slug(nodeName(PATH.country))}${SINCE ? "_since-" + SINCE : ""}.xlsx`;
+  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
 }
 // full screen: the network and its panel together
 $("#fs").onclick = () => { const v = $("#v-net"); if (!document.fullscreenElement) (v.requestFullscreen ? v.requestFullscreen() : v.webkitRequestFullscreen && v.webkitRequestFullscreen()); else document.exitFullscreen(); };
@@ -1067,12 +1300,13 @@ const SHORTS = Object.fromEntries(Object.entries(SHORT_ID).filter(([id]) => D.in
 function shortName(n) { if (SHORTS[n]) return SHORTS[n]; const m = n.match(/\(([^)]+)\)\s*$/); return m && m[1].length < 26 ? m[1] : n.split(" – ")[0].slice(0, 26); }
 function highlight() {
   if (!window._net) return; const {node, link, ls} = window._net;
+  if (!dealFocus && pathFocus) { const k = pathFocus.keep; node.classed("faded", d => !k.has(d.id)); link.classed("faded", l => !(k.has(l.source.id || l.source) && k.has(l.target.id || l.target))); return; }
   if (dealFocus) { const ds = dealSets(dealFocus, ls); node.classed("faded", d => !ds.keep.has(d.id)); link.classed("faded", l => !ds.hot.has(l)); return; }
   if (!selected) { node.classed("faded", false); link.classed("faded", false); return; }
   const nb = new Set([selected]); ls.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === selected) nb.add(t); if (t === selected) nb.add(s); });
   node.classed("faded", d => !nb.has(d.id)); link.classed("faded", l => (l.source.id || l.source) !== selected && (l.target.id || l.target) !== selected);
 }
-svg.on("click", e => { if (e.target === svg.node()) { selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; if (had) buildGraph(); highlight(); netIntro(); } });
+svg.on("click", e => { if (e.target === svg.node()) { resetPath(); selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; if (had) buildGraph(); highlight(); netIntro(); } });
 function bars(items, color) { const max = Math.max(1, ...items.map(x => x[1]));
   return items.map(([l, v]) => `<div class="bar"><span>${esc(l)}</span><span class="track"><i style="width:${(100 * v / max).toFixed(1)}%;background:${color}"></i></span><span class="val">${fmt(v)}</span></div>`).join(""); }
 function dealList(ds, n = 12) { return ds.filter(dealOk).sort((a, b) => b.v - a.v).slice(0, n).map(d => `<div class="deal">${esc(d.t)}<div class="meta">${esc(shortName(instName(d.i)))}, ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? ", " + esc(d.y) : ", no date"}, ${esc(d.n)} · <span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.e ? " (estimated share)" : ""}${d.gu ? ` · <span style="color:var(--t-eu)" title="${esc(d.gu)}">EU EFSD+ guarantee</span>` : ""} <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join(""); }
@@ -1140,7 +1374,7 @@ function netIntro() {
     <div class="hint">Same total and rules as the tracker's header (investment and development finance since 1999; EU humanitarian aid and foreign-policy grants excluded). ${D.data_status === "live"
       ? `Tracker data of ${esc(D.generated)}, read at this build.`
       : `<span style="color:#ffc9a8">Using a saved copy of the tracker data of ${esc(D.generated)}: this site is not connected to the tracker, so its total may differ. Set TRACKER_SITE_URL in network.py.</span>`}</div>
-    <h3>How to read it</h3><p class="hint">Click any dot for its details and sources. Click a country to see, in this panel, the sectors it receives money in. Click empty space to clear. Use the buttons to add sectors or frameworks, "Since" to look at a period, and the search box to find an actor or a deal.</p>
+    <h3>How to read it</h3><p class="hint">Click in this order: (1) a member state or EU body, (2) one of its institutions, (3) a beneficiary country. The panel then shows only that institution's deals in that country, with sectors, contractors and frameworks to open if you want them, and a Download Excel button. Click any other dot for its details and sources. Click empty space to clear. Use the buttons to add sectors or frameworks, "Since" to look at a period, and the search box to find an actor or a deal.</p>
     ${D.site ? `<p><a href="${esc(D.site)}" target="_blank" rel="noopener" style="color:var(--accent)">Open the EU-CFA Public finance tracker</a></p>` : ""}`;
 }
 netIntro();
@@ -1171,7 +1405,7 @@ function dealPanel(d) {
     ${d.eu && Object.keys(d.eu).length ? `<h3>EU or member-state money named</h3>` + [...new Set(Object.values(d.eu))].slice(0, 2).map(q => `<div class="meta">“${esc(q)}”</div>`).join("") : ""}
     <p><a href="${esc(d.u)}" target="_blank" rel="noopener" style="color:var(--accent)">Source record</a></p>
     <p class="hint">On the network, the institution and the country${d.c.length === 1 ? "" : "s"} of this deal are lit up. Click empty space to clear.</p>`;
-  dealFocus = d;
+  resetPath(); dealFocus = d;
   revealNode("i:" + d.i, true);
   if (USE3D && G3) setHover(null); else highlight();
 }
@@ -1188,7 +1422,7 @@ function runSearch() {
     (actors.length ? `<div class="grp">Actors</div>` + actors.map(n => `<button data-a="${esc(n.id)}">${esc(n.l)}<span class="k">${esc(KLAB[n.k] || n.k)}${n.t ? " · " + esc(TYPELABEL[n.t] || n.t) : ""}</span></button>`).join("") : "") +
     (deals.length ? `<div class="grp">Deals</div>` + deals.map(d => `<button data-d="${esc(d.id)}">${esc(d.t.slice(0, 90))}<span class="k">${esc(shortName(instName(d.i)))} · ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? " · " + esc(d.y) : ""} · ${fmt(d.v)}</span></button>`).join("") : "");
   NR.hidden = false;
-  NR.querySelectorAll("button[data-a]").forEach(b => b.onclick = () => { NR.hidden = true; revealNode(b.dataset.a); });
+  NR.querySelectorAll("button[data-a]").forEach(b => b.onclick = () => { NR.hidden = true; revealNode(b.dataset.a, true); clickNode(nodeById[b.dataset.a]); });
   NR.querySelectorAll("button[data-d]").forEach(b => b.onclick = () => { NR.hidden = true; const d = D.deals.find(x => x.id === b.dataset.d); if (d) dealPanel(d); });
 }
 
