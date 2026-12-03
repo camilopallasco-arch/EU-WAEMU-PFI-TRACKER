@@ -1061,7 +1061,7 @@ function drillPanel(x) {
   else html += `<div class="big">${x.total ? fmt(x.total) : "amount not published"}</div>
     <div class="hint">Commitments in ${esc(cname)} ${period}: ${x.deals.length} deal${x.deals.length === 1 ? "" : "s"}${x.noAmt ? `, ${x.noAmt} without a published amount` : ""}.${multi ? ` ${multi} deal${multi === 1 ? " covers" : "s cover"} several countries: ${esc(cname)} is credited an equal share (estimate).` : ""}</div>`;
   html += `<button class="xlbtn" id="xldl"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m0 0L4.5 6.5M8 10l3.5-3.5M2 12v3h12v-3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>Download Excel</button>
-    <div class="hint">Deals, sectors, commitments by year, investors, contractors and frameworks, one sheet each.</div>`;
+    <div class="hint">Summary, deals with source links, sectors, instruments, commitments by year, overlapping institutions, investors, every European deal in the country, contractors, frameworks, and methods.</div>`;
   html += `<h3>Look further</h3><p class="hint">Open a section to see it; tick "Show on the network" to light it up there too.</p>
     <details class="more" data-sec="sector"><summary>Sectors<span class="meta">${secRows.length}</span></summary>${chk("sector")}${secRows.length ? bars(secRows.map(([s, o]) => [s, o.v]), css("--k-sec")) : `<p class="hint">None recorded.</p>`}</details>
     <details class="more" data-sec="contractor"><summary>Contractors paid by ${esc(iname)}<span class="meta">${x.contracts.length}</span></summary>${x.contracts.length ? chk("contractor") + x.contracts.map(c => `<div class="deal">${esc(c.f)}<div class="meta">${esc(c.o || c.p)}${c.d ? ", " + esc(c.d) : ""}</div><div class="meta"><span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners` : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No contract paid by ${esc(iname)} in ${esc(cname)} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).</p>`}</details>
@@ -1114,70 +1114,169 @@ function zipStore(files) {
 }
 const xesc = v => String(v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 const colL = i => { let s = ""; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - 1 - m) / 26; } return s; };
+// cells: a number, a text, {p: number} (one decimal), {t: text, link: url} (clickable), {h: text} (bold section title)
 function sheetXml(rows, widths) {
+  const links = [];
   const cols = `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols>`;
+  const str = (ref, v, st) => `<c r="${ref}" t="inlineStr"${st ? ` s="${st}"` : ""}><is><t xml:space="preserve">${xesc(String(v).slice(0, 32000))}</t></is></c>`;
   const body = rows.map((r, ri) => `<row r="${ri + 1}">` + r.map((v, ci) => {
     if (v === null || v === undefined || v === "") return "";
     const ref = colL(ci) + (ri + 1);
-    if (typeof v === "number" && isFinite(v)) return `<c r="${ref}" s="${ri === 0 ? 1 : 2}"><v>${Math.round(v)}</v></c>`;
-    return `<c r="${ref}" t="inlineStr"${ri === 0 ? ' s="1"' : ""}><is><t xml:space="preserve">${xesc(v)}</t></is></c>`;
+    if (typeof v === "number") return isFinite(v) ? `<c r="${ref}" s="${ri === 0 ? 1 : 2}"><v>${Math.round(v)}</v></c>` : "";
+    if (typeof v === "object" && "p" in v) return isFinite(v.p) ? `<c r="${ref}" s="4"><v>${Math.round(v.p * 10) / 10}</v></c>` : "";
+    if (typeof v === "object" && "h" in v) return str(ref, v.h, 1);
+    if (typeof v === "object" && v.link) { if (/^https?:\/\//.test(v.link)) { links.push([ref, v.link]); return str(ref, v.t || v.link, 3); } return str(ref, v.t || v.link); }
+    return str(ref, v, ri === 0 ? 1 : 0);
   }).join("") + `</row>`).join("");
-  return `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${cols}<sheetData>${body}</sheetData></worksheet>`;
+  const hl = links.length ? `<hyperlinks>${links.map(([ref], k) => `<hyperlink ref="${ref}" r:id="rL${k + 1}"/>`).join("")}</hyperlinks>` : "";
+  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${cols}<sheetData>${body}</sheetData>${hl}</worksheet>`;
+  const rels = links.length ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${links.map(([, u], k) => `<Relationship Id="rL${k + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${xesc(u)}" TargetMode="External"/>`).join("")}</Relationships>` : null;
+  return {xml, rels};
 }
 function xlsxBlob(sheets) {
   const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
+  const built = sheets.map(s => sheetXml(s.rows, s.widths));
   const files = [
     {name: "[Content_Types].xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`},
     {name: "_rels/.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
-    {name: "xl/workbook.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook ${NS} ${R}><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`},
+    {name: "xl/workbook.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook ${NS} ${R}><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name.slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`},
     {name: "xl/_rels/workbook.xml.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`},
-    {name: "xl/styles.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet ${NS}><fonts count="2"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="3"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`},
-    ...sheets.map((s, i) => ({name: `xl/worksheets/sheet${i + 1}.xml`, text: sheetXml(s.rows, s.widths)}))
+    {name: "xl/styles.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet ${NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0"/></numFmts><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`},
+    ...built.map((b, i) => ({name: `xl/worksheets/sheet${i + 1}.xml`, text: b.xml})),
+    ...built.map((b, i) => b.rels && ({name: `xl/worksheets/_rels/sheet${i + 1}.xml.rels`, text: b.rels})).filter(Boolean)
   ];
   return zipStore(files);
 }
+// Publish What You Fund, Aid Transparency Index 2026 (entered by hand, as in About); the DFI Transparency Index 2025 score comes from the tracker
+const ATI_SCORE = {"eu-intpa": "85.1/100", "afd": "66.9/100", "ebrd": "59.2/100 (public-sector portfolio), 55.3/100 (private-sector portfolio)"};
+const INSTR = ["Grant", "Loan", "Equity", "Guarantee", "Export finance", "Unknown"];
 function drillSheets(x) {
-  const iname = nodeName(PATH.inst), cname = nodeName(PATH.country), inst = D.inst[x.i] || {};
-  const cn = c => (D.countries[c] || {}).n || c, NP = "amount not published";
+  const iname = nodeName(PATH.inst), cname = nodeName(PATH.country), inst = D.inst[x.i] || {}, cc = x.cc;
+  const cn = c => (D.countries[c] || {}).n || c, NP = "amount not published", pct = (a, b) => b ? {p: 100 * a / b} : "";
+  const L = (u, t) => u ? {t: t || u, link: u} : "";
+  const instr = d => INSTR.includes(d.n) ? d.n : (d.n || "Unknown");
   const period = SINCE ? `${SINCE} onward (deals without a date left out)` : "1999 onward (all years)";
-  const gu = x.deals.filter(d => d.gu);
+  const share = x.share, mine = x.deals;
+  // every European deal in this country, all institutions, in the chosen period
+  const all = D.deals.filter(d => d.c.includes(cc) && dealOk(d));
+  const ctot = all.reduce((t, d) => t + share(d), 0);
+  const byInst = {}; all.forEach(d => { const o = byInst[d.i] = byInst[d.i] || {n: 0, v: 0, secs: {}, cells: new Set()}; o.n++; o.v += share(d); o.secs[d.s || "Sector not recorded"] = (o.secs[d.s || "Sector not recorded"] || 0) + share(d); o.cells.add(d.s || "Sector not recorded"); });
+  const rankList = Object.entries(byInst).sort((a, b) => b[1].v - a[1].v), rank = rankList.findIndex(([i]) => i === x.i) + 1;
+  // which deals are co-financed, and with whom (title matching, as in the overlap report)
+  const cofOf = {}; x.cof.forEach(c => c.m.forEach(m => { if (m[0] === x.i) cofOf[m[4]] = (cofOf[m[4]] || []).concat(c.m.filter(o => o[0] !== x.i).map(o => o[0])); }));
+  // instruments
+  const ins = {}; mine.forEach(d => { const k = instr(d); ins[k] = ins[k] || {n: 0, v: 0, np: 0}; ins[k].n++; ins[k].v += share(d); if (!d.v) ins[k].np++; });
+  const insKeys = INSTR.filter(k => ins[k]).concat(Object.keys(ins).filter(k => !INSTR.includes(k)));
+  // sectors, with the country's whole European money in each sector
+  const secAll = {}; all.forEach(d => { const s = d.s || "Sector not recorded"; secAll[s] = secAll[s] || {}; secAll[s][d.i] = (secAll[s][d.i] || 0) + share(d); });
+  const hhi = o => { const t = Object.values(o).reduce((a, b) => a + b, 0); return t ? Math.round(Object.values(o).reduce((a, v) => a + (100 * v / t) ** 2, 0)) : ""; };
+  const secRows = Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v).map(([s, o]) => {
+    const ds = mine.filter(d => (d.s || "Sector not recorded") === s), yrs = ds.map(d => +d.y).filter(Boolean);
+    const field = secAll[s] || {}, ftot = Object.values(field).reduce((a, b) => a + b, 0);
+    const ranked = Object.entries(field).sort((a, b) => b[1] - a[1]), lead = ranked[0];
+    return [s, o.n, o.v || NP, pct(o.v, x.total), ...insKeys.map(k => ds.filter(d => instr(d) === k).reduce((t, d) => t + share(d), 0) || ""),
+      yrs.length ? Math.min(...yrs) + "" : "", yrs.length ? Math.max(...yrs) + "" : "",
+      ftot || "", pct(o.v, ftot), (ranked.findIndex(([i]) => i === x.i) + 1) + " of " + ranked.length, ranked.length - 1,
+      lead ? shortName(instName(lead[0])) : "", lead ? pct(lead[1], ftot) : "", hhi(field)];
+  });
+  // other institutions in the country and how much they overlap with this one
+  const me = byInst[x.i] || {secs: {}, cells: new Set()};
+  const gpos = Object.fromEntries((D.top || []).map((id, k) => [id, k])), gp = D.top && D.top.includes(x.i);
+  const others = rankList.filter(([i]) => i !== x.i).map(([i, o]) => {
+    const shared = [...o.cells].filter(s => me.cells.has(s)), uni = new Set([...o.cells, ...me.cells]).size;
+    const ov = shared.reduce((t, s) => t + Math.min(me.secs[s] || 0, o.secs[s] || 0), 0);
+    const cof = x.cof.filter(c => c.m.some(m => m[0] === i)).length;
+    const glob = gp && i in gpos ? D.mjac[gpos[x.i]][gpos[i]] : null;
+    const oi = D.inst[i] || {};
+    return {i, row: [instName(i), TYPELABEL[oi.t] || oi.t || "", nodeName(ownerOf(i)), o.n, o.v || NP, pct(o.v, ctot),
+      shared.length, uni ? {p: 100 * shared.length / uni} : "", ov || "", shared.sort((a, b) => Math.min(me.secs[b], o.secs[b]) - Math.min(me.secs[a], o.secs[a])).join("; "),
+      cof, glob == null ? "not computed (outside the 24 largest)" : {p: glob}], ov, shared: shared.length, cof};
+  }).sort((a, b) => (b.ov - a.ov) || (b.shared - a.shared) || (b.cof - a.cof));
+  const principal = others.filter(o => o.ov > 0 || o.cof > 0).slice(0, 5);
+  const yrs = mine.map(d => +d.y).filter(Boolean), biggest = mine.filter(d => d.v)[0], gu = mine.filter(d => d.gu);
   const summary = [["Field", "Value"],
-    ["Institution", iname], ["Type", TYPELABEL[inst.t] || inst.t || ""], ["Owner (member state or EU)", nodeName(x.own)],
-    ["Beneficiary country", cname], ["Period", period], ["Deals", x.deals.length], ["Deals without a published amount", x.noAmt],
-    ["Commitments attributed to " + cname + " (EUR)", x.deals.length && x.total ? x.total : NP],
-    ["How amounts are counted", "Committed amounts as published by the source. A deal covering several countries is split equally between them; that share is an estimate and is flagged in the Deals sheet."],
+    [{h: "The institution"}], ["Institution", iname], ["Type", TYPELABEL[inst.t] || inst.t || ""], ["Owner (member state or EU)", nodeName(x.own)],
+    ["Transparency: PWYF DFI Transparency Index 2025", inst.tr || "not assessed"], ["Transparency: PWYF Aid Transparency Index 2026", ATI_SCORE[x.i] || "not assessed"],
+    [{h: "Its money in " + cname}], ["Beneficiary country", cname], ["Period", period],
+    ["Deals", mine.length], ["Deals without a published amount", x.noAmt],
+    ["Commitments credited to " + cname + " (EUR)", mine.length && x.total ? x.total : NP],
+    ["First and last year with a deal", yrs.length ? Math.min(...yrs) + " – " + Math.max(...yrs) : "no dated deal"],
+    ["Largest deal", biggest ? biggest.t + " (" + fmt(biggest.v) + (biggest.y ? ", " + biggest.y : "") + ")" : NP],
+    ["Instruments", insKeys.map(k => `${k}: ${ins[k].n} deal${ins[k].n === 1 ? "" : "s"}, ${fmt(ins[k].v)} (${x.total ? Math.round(100 * ins[k].v / x.total) : 0}%)`).join("; ") || "none"],
+    ["Main sectors", secRows.slice(0, 3).map(r => `${r[0]} (${typeof r[2] === "number" ? fmt(r[2]) : r[2]})`).join("; ") || "none"],
     ["Deals covered by an EU EFSD+ guarantee", gu.length],
-    ["Contracts paid by this institution in " + cname, x.contracts.length],
-    ["Frameworks linking the two", x.fws.length],
-    ["Data", "EU-CFA Public Finance Tracker data of " + D.generated],
-    ["Exported", new Date().toISOString().slice(0, 10)]].concat(D.site ? [["Tracker", D.site]] : []);
-  const deals = [["Title", "Year", "Sector", "Type of finance", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "EU guarantee", "EU or member-state money named", "Source"]]
-    .concat(x.deals.map(d => [d.t, d.y || "no date", d.s || "", d.n || "", d.v ? d.v : NP, d.v ? x.share(d) : "",
-      d.c.length > 1 ? "yes: split equally between " + d.c.length + " countries" : d.e ? "yes: estimated share in the source" : "no",
-      d.c.map(cn).join(", "), d.gu || "", d.eu ? Object.keys(d.eu).map(instName).join(", ") : "", d.u || ""]));
-  const secs = [["Sector", "Deals", "Commitments credited (EUR)", "Share of total (%)"]]
-    .concat(Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v).map(([s, o]) => [s, o.n, o.v || NP, x.total ? Math.round(1000 * o.v / x.total) / 10 + "" : ""]));
-  const years = [["Year", "Deals", "Commitments credited (EUR)"]]
-    .concat(Object.entries(x.years).sort((a, b) => String(a[0]).localeCompare(String(b[0]))).map(([y, o]) => [y, o.n, o.v || NP]));
+    [{h: "Its place among European institutions in " + cname}],
+    ["All European public money in " + cname + " (EUR)", ctot || NP], ["Institutions active in " + cname, rankList.length],
+    ["Rank of " + shortName(iname) + " by amount", rank ? rank + " of " + rankList.length : "no deal"], ["Its share of European money in " + cname, pct(x.total, ctot)],
+    ["Principal overlapping institutions", principal.length ? principal.map(o => `${shortName(instName(o.i))} (${o.shared} shared sector${o.shared === 1 ? "" : "s"}, overlap ${fmt(o.ov)}${o.cof ? ", " + o.cof + " co-financed project" + (o.cof === 1 ? "" : "s") : ""})`).join("; ") : "none"],
+    [{h: "Contractors, frameworks"}], ["Contracts paid by this institution in " + cname, x.contracts.length], ["Frameworks linking the two", x.fws.length ? x.fws.map(f => f.l).join("; ") : "none"],
+    [{h: "About this file"}], ["Data", "EU-CFA Public Finance Tracker data of " + D.generated], ["Exported", new Date().toISOString().slice(0, 10)],
+    ["Methods", "See the sheet 'Methods and sources'"]].concat(D.site ? [["Tracker", L(D.site)]] : []);
+  const dealHead = ["Title", "Year", "Sector", "Instrument", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "Implementing or delegating organisation (as in the source)", "EU guarantee", "EU or member-state money named", "Co-financed with (title matching)", "Source"];
+  const dealRow = d => [d.t, d.y || "no date", d.s || "", instr(d), d.v ? d.v : NP, d.v ? share(d) : "",
+    d.c.length > 1 ? "yes: split equally between " + d.c.length + " countries" : d.e ? "yes: estimated share in the source" : "no",
+    d.c.map(cn).join(", "), d.g ? d.g + (d.gm ? " (" + d.gm + ")" : "") : "", d.gu || "", d.eu ? Object.keys(d.eu).map(instName).join(", ") : "",
+    [...new Set(cofOf[d.u] || [])].map(i => shortName(instName(i))).join(", "), L(d.u, "source record")];
+  const deals = [dealHead].concat(mine.map(dealRow));
+  const secs = [["Sector", "Deals", "Commitments credited (EUR)", "Share of its total (%)", ...insKeys.map(k => k + " (EUR)"), "First year", "Last year",
+    `All European money in this sector in ${cname} (EUR)`, "Its share of the sector (%)", "Its rank in the sector", "Other institutions in the sector", "Lead institution", "Lead's share (%)", "Concentration (HHI, 0–10,000)"]].concat(secRows);
+  const insSheet = [["Instrument", "Deals", "Of which without a published amount", "Commitments credited (EUR)", "Share of its total (%)"]]
+    .concat(insKeys.map(k => [k, ins[k].n, ins[k].np, ins[k].v || NP, pct(ins[k].v, x.total)]))
+    .concat([[], [{h: "Sector × instrument (EUR credited)"}], ["Sector", ...insKeys]])
+    .concat(secRows.map(r => [r[0], ...insKeys.map((k, j) => r[4 + j])]));
+  const yearMap = {}; mine.forEach(d => { const y = d.y || "no date"; yearMap[y] = yearMap[y] || {n: 0, v: 0}; yearMap[y].n++; yearMap[y].v += share(d); yearMap[y][instr(d)] = (yearMap[y][instr(d)] || 0) + share(d); });
+  const years = [["Year", "Deals", "Commitments credited (EUR)", ...insKeys.map(k => k + " (EUR)")]]
+    .concat(Object.keys(yearMap).sort().map(y => [y, yearMap[y].n, yearMap[y].v || NP, ...insKeys.map(k => yearMap[y][k] || "")]));
+  const ovl = [["Institution", "Type", "Owner", `Deals in ${cname}`, `Money in ${cname} (EUR)`, `Share of European money in ${cname} (%)`,
+    "Sectors shared with " + shortName(iname), "Overlap in this country (%)", "Overlap amount (EUR)", "Shared sectors, largest overlap first", "Co-financed projects with " + shortName(iname), "Overlap across the Franc Zone (%)"]]
+    .concat(others.map(o => o.row));
   const inv = [["Role", "Actor", "Deal or project", "Amount (EUR)", "Note", "Source"],
-    ["Lead institution", iname, x.deals.length + " deals", x.total || NP, "Commitments credited to " + cname, ""],
+    ["Lead institution", iname, mine.length + " deals", x.total || NP, "Commitments credited to " + cname, ""],
     ["Owner", nodeName(x.own), "", "", "Member state or EU body that owns or funds the institution", ""]];
-  gu.forEach(d => inv.push(["EU guarantee (EFSD+)", "European Union", d.t, d.v || NP, "Covers part of the risk; not additional EU money", d.u || ""]));
-  x.deals.filter(d => d.eu && Object.keys(d.eu).length).forEach(d => Object.entries(d.eu).forEach(([k, q]) => inv.push(["EU or member-state money named", instName(k), d.t, "", q, d.u || ""])));
-  x.cof.forEach(c => c.m.filter(m => m[0] !== x.i).forEach(m => inv.push(["Co-financier (found by matching titles)", instName(m[0]), m[1], m[3] || NP, "Shared words: " + c.w.join(", ") + (m[2] ? "; year " + m[2] : ""), m[4] || ""])));
+  gu.forEach(d => inv.push(["EU guarantee (EFSD+)", "European Union", d.t, d.v || NP, "Covers part of the risk; not additional EU money", L(d.u, "source record")]));
+  mine.filter(d => d.g).forEach(d => inv.push(["Implementing agency", d.g + (d.gm ? " (" + d.gm + ")" : ""), d.t, d.v || NP, "Implements this money for " + shortName(iname), L(d.u, "source record")]));
+  mine.filter(d => d.eu && Object.keys(d.eu).length).forEach(d => Object.entries(d.eu).forEach(([k, q]) => inv.push(["EU or member-state money named", instName(k), d.t, "", q, L(d.u, "source record")])));
+  x.cof.forEach(c => c.m.filter(m => m[0] !== x.i).forEach(m => inv.push(["Co-financier (title matching)", instName(m[0]), m[1], m[3] || NP, "Shared words: " + c.w.join(", ") + (m[2] ? "; year " + m[2] : ""), L(m[4], "source record")])));
   const con = [["Contract holder", "Member state of the holder", "Object", "Project", "Date", "Contract amount (EUR)", "Partners", "Share credited to this holder (EUR)", "Paid by", "Source"]]
     .concat(x.contracts.length ? x.contracts.flatMap(c => (c.g && c.g.length ? c.g : [[c.f, c.ms]]).map(([g, m]) => [g, m || "", c.o || "", c.p || c.proj || "", c.d || "",
-      c.v ? c.v : (c.amt_txt || NP), c.parts || 1, c.v ? (c.parts > 1 ? c.v / c.parts : c.v) : "", c.paid || "", c.src || ""]))
+      c.v ? c.v : (c.amt_txt || NP), c.parts || 1, c.v ? (c.parts > 1 ? c.v / c.parts : c.v) : "", c.paid || "", L(c.src, "source")]))
       : [[`No contract paid by ${iname} in ${cname} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).`]]);
-  const fw = [["Framework", "Kind", "Source"]].concat(x.fws.length ? x.fws.map(f => [f.l, f.fk || "", f.src || ""]) : [["None found"]]);
+  const fw = [["Framework", "Kind", "Source"]].concat(x.fws.length ? x.fws.map(f => [f.l, f.fk || "", L(f.src, "source")]) : [["None found"]]);
+  const allSheet = [["Institution", "Owner", "Type", ...dealHead.slice(0, 4), dealHead[4], dealHead[5], dealHead[6], dealHead[8], "EU guarantee", "Source"]]
+    .concat(all.sort((a, b) => (b.i === x.i) - (a.i === x.i) || share(b) - share(a)).map(d => { const r = dealRow(d), oi = D.inst[d.i] || {};
+      return [instName(d.i), nodeName(ownerOf(d.i)), TYPELABEL[oi.t] || oi.t || "", ...r.slice(0, 7), r[8], r[9], r[12]]; }));
+  const methods = [["Topic", "How it is done"],
+    [{h: "Scope"}],
+    ["What is counted", "Investment and development finance from European public financial institutions (development banks, DFIs, promotional banks, export credit agencies, EU institutions) and World Bank trust funds financed by European donors, to the 14 CFA franc countries, since 1999. EU humanitarian aid and foreign-policy grants are excluded. Same rules as the EU-CFA Public Finance Tracker."],
+    ["Amounts", "Commitments as published by each source, converted to euros at ECB reference rates. When no amount is published the deal is listed with 'amount not published' and counts as zero in totals: no amount is estimated or invented."],
+    ["Deals covering several countries", "The amount is split equally between the countries named. That share is an estimate and is flagged on every deal concerned. 'Estimated share in the source' means the tracker already holds an estimate for that deal."],
+    ["Instruments", "Grant, loan, equity, guarantee or export finance, as recorded by the source (IATI finance type or the institution's own label). 'Unknown' when the source does not say."],
+    ["Sectors", "Each deal is placed in one of the tracker's 11 sectors from its sector codes or its title. 'Other (social, humanitarian, multi-sector)' collects deals that fit none or several."],
+    [{h: "Overlap"}],
+    ["Overlap in this country (%)", "Share of the sectors where at least one of the two institutions is active in this country in which both are active (Jaccard index). Deals without a published amount count, since they show presence."],
+    ["Overlap amount (EUR)", "For each shared sector, the smaller of the two institutions' amounts, added up: the money that could be duplicated."],
+    ["Overlap across the Franc Zone (%)", "The same Jaccard index computed over country–sector cells in all 14 countries, as in the network's Overlap tab and the overlap report. Computed for the 24 largest institutions."],
+    ["Co-financed projects", "Deals of different institutions in the same country whose titles share rare words (for example a place or a project name). Found automatically: check the source records before citing."],
+    ["Concentration (HHI)", "Herfindahl–Hirschman index of the institutions' shares of European money in that sector and country (0–10,000). Above 2,500: one or two institutions dominate."],
+    ["Lead institution", "The institution with the largest amount in that sector in this country."],
+    [{h: "Other"}],
+    ["EU guarantee (EFSD+)", "The EU covers part of the risk of these operations. The amount shown is the institution's own investment, not additional EU money."],
+    ["Contractors", "Only contracts that this institution paid, from AFD open data (contracts with EU financial participation), national procurement portals and World Bank awards read by the procurement scraper. Consortium contracts are split equally between partners (estimate). Contracts paid by national budgets or World Bank credits are left out of this file."],
+    ["Frameworks", "Team Europe Initiatives, Global Gateway packages, energy partnerships and similar programmes naming this institution (or its member state) and this country. They carry no amounts."],
+    ["Transparency scores", "Publish What You Fund: DFI Transparency Index 2025 and Aid Transparency Index 2026. 'not assessed' means the institution is not in that index."],
+    [{h: "Sources"}]].concat((D.tracker_sources || []).map(r => [r.name + (r.provider ? " (" + r.provider + ")" : ""), r.url ? {t: (r.provides || "").slice(0, 300) || r.url, link: r.url} : (r.provides || "")]));
   return [
-    {name: "Summary", rows: summary, widths: [44, 90]},
-    {name: "Deals", rows: deals, widths: [60, 9, 26, 18, 18, 22, 30, 30, 26, 30, 50]},
-    {name: "Sectors", rows: secs, widths: [36, 8, 24, 16]},
-    {name: "Commitments by year", rows: years, widths: [12, 8, 24]},
-    {name: "Investors", rows: inv, widths: [34, 40, 50, 18, 50, 50]},
-    {name: "Contractors", rows: con, widths: [44, 12, 40, 40, 12, 18, 9, 20, 40, 50]},
-    {name: "Frameworks", rows: fw, widths: [60, 30, 50]}];
+    {name: "Summary", rows: summary, widths: [46, 110]},
+    {name: "Deals", rows: deals, widths: [60, 9, 26, 14, 18, 22, 30, 30, 26, 26, 30, 30, 18]},
+    {name: "Sectors", rows: secs, widths: [36, 8, 22, 14, ...insKeys.map(() => 16), 10, 10, 24, 14, 14, 14, 20, 12, 16]},
+    {name: "Instruments", rows: insSheet, widths: [36, ...insKeys.map(() => 18)].map((w, i) => Math.max(w, [36, 8, 18, 24, 18][i] || 0))},
+    {name: "Commitments by year", rows: years, widths: [12, 8, 24, ...insKeys.map(() => 16)]},
+    {name: "Overlapping institutions", rows: ovl, widths: [44, 22, 18, 10, 18, 14, 12, 12, 18, 60, 14, 18]},
+    {name: "Investors", rows: inv, widths: [34, 40, 50, 18, 50, 18]},
+    {name: "All deals in " + cname.replace(/[\[\]:*?\/\\]/g, ""), rows: allSheet, widths: [40, 18, 20, 60, 9, 26, 14, 18, 22, 30, 26, 26, 18]},
+    {name: "Contractors", rows: con, widths: [44, 12, 40, 40, 12, 18, 9, 20, 40, 14]},
+    {name: "Frameworks", rows: fw, widths: [60, 30, 14]},
+    {name: "Methods and sources", rows: methods, widths: [44, 120]}];
 }
 function downloadDrill(x) {
   const slug = s => s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
