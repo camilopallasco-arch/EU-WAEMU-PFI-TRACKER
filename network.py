@@ -86,7 +86,7 @@ for a in T["allocations"]:
         continue
     d = deals.setdefault(inv["investment_id"], {"id": inv["investment_id"], "i": inv["institution_id"], "t": inv["title"][:160],
                                                 "y": inv.get("year") or "", "n": inv.get("instrument", ""), "s": inv.get("sector_broad", ""),
-                                                "u": inv.get("source_url", ""), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "gu": inv.get("efsd_guarantee", ""), "v": 0.0, "c": [], "e": False})
+                                                "u": inv.get("source_url", "").replace("df[ds]=dsDisseminateFinalCloud", "lc=en&df[ds]=dsDisseminateFinalDMZ"), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "gu": inv.get("efsd_guarantee", ""), "v": 0.0, "c": [], "e": False})
     if inv.get("cofunders") and "cf" not in d:
         d["cf"] = inv["cofunders"]; d["cp"] = inv.get("cofund_project") or inv["investment_id"]
     d["v"] += a.get("amount_attributed_eur") or 0
@@ -1770,7 +1770,9 @@ LIBS = {"three.min.js": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.
 for name, url in LIBS.items():
     if not (REF / name).exists():
         (REF / name).write_bytes(get(url))
-html = (TEMPLATE.replace("/*__DATA__*/null", json.dumps(bundle, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
+html = (TEMPLATE.replace("/*__DATA__*/null", json.dumps(bundle, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/")
+                                    # the OECD's old Data Explorer address no longer opens: point every saved link to the working one
+                                    .replace("df[ds]=dsDisseminateFinalCloud", "lc=en&df[ds]=dsDisseminateFinalDMZ"))
                 .replace("/*__D3__*/", d3.read_text(encoding="utf-8"))
                 .replace("/*__THREE__*/", (REF / "three.min.js").read_text(encoding="utf-8").replace("console.warn('Scripts", "void('Scripts", 1))
                 .replace("/*__FG3D__*/", (REF / "3d-force-graph.min.js").read_text(encoding="utf-8")))
