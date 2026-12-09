@@ -444,6 +444,38 @@ if verified_path.exists():   # deal id, co-funding institution id, source url, q
             cof_add(("hand", d["id"]), d, (r.get("cofunder_id") or "").strip(), r.get("cofunder_id", ""), f"Checked by hand: \u201c{r['quote'].strip()}\u201d", r["source_url"].strip())
         else:
             warnings.append(f"cofinancing_verified.csv: row for deal {r.get('deal_id')!r} skipped (unknown deal, or no source or quote).")
+# statements found in project documents by the tracker's monthly reader: they count only once checked by hand.
+# data/network/cofinancing_to_check.csv lists them all; write "yes" in its first column (confirmed) for each one that is right,
+# "no" for each one that is not. The file is rewritten at every build, keeping your answers.
+check_path = DATA / "cofinancing_to_check.csv"
+answers = {}
+if check_path.exists():
+    for r in csv.DictReader(open(check_path, encoding="utf-8-sig")):
+        if r.get("key"):
+            answers[r["key"]] = (r.get("confirmed") or "").strip().lower()
+to_check, n_conf = [], 0
+cand_rows = []
+already = {(did, iid) for g in groups.values() for did in g["deals"] for iid in g["ev"]}   # stated elsewhere already
+for c in T.get("cofin_candidates", []):
+    d = deals.get(c["deal_id"])
+    if not d or c["cofunder_id"] not in INST:
+        continue
+    a = answers.get(c["key"], "")
+    if not a and (d["id"], c["cofunder_id"]) in already:
+        a = "already counted"
+    cand_rows.append({"confirmed": a, "institution": INST[d["i"]].get("name", d["i"]),
+                      "deal": d["t"], "co_funder_named": c["cofunder_id"], "quote": c["quote"], "source": c["src"], "kind": c["kind"],
+                      "deal_id": c["deal_id"], "key": c["key"]})
+    if a in ("yes", "oui", "y", "x", "1", "true"):
+        cof_add(("doc", d["id"]), d, c["cofunder_id"], c["cofunder_id"], f"{c['kind']}, checked by hand: \u201c{c['quote']}\u201d", c["src"]); n_conf += 1
+    elif a not in ("no", "non", "n", "0", "false", "already counted"):
+        to_check.append({"d": d["id"], "t": d["t"], "i": d["i"], "cf": c["cofunder_id"], "q": c["quote"][:400], "u": c["src"], "k": c["kind"], "key": c["key"]})
+if cand_rows or check_path.exists():
+    cand_rows.sort(key=lambda r: (r["confirmed"] != "", r["institution"], r["deal"]))
+    with open(check_path, "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["confirmed", "institution", "deal", "co_funder_named", "quote", "source", "kind", "deal_id", "key"])
+        w.writeheader(); w.writerows(cand_rows)
+print(f"co-financing statements from documents: {len(cand_rows)} ({n_conf} confirmed, {len(to_check)} to check)")
 cofin = []
 for (pub, _), g in groups.items():
     ds = sorted(g["deals"].values(), key=lambda d: -d["v"])
@@ -1567,7 +1599,9 @@ function cofinHtml(c) { return `<div class="deal"><b>${c.m.map(m => esc(shortNam
 function cofEv(c) { return (c.ev || []).map(e => `<div class="meta">· ${esc(shortName(instName(e.i)))} named as co-funder${e.as && e.as !== e.i ? " (as “" + esc(e.as.replace(/^[A-Z]{2}(-[A-Z0-9]+)+\s+/, "")) + "”)" : ""}: ${esc(e.e)} <a href="${esc(e.u)}" target="_blank" rel="noopener">source</a></div>`).join(""); }
 function ovlIntro() {
   $("#ovlpanel").innerHTML = `<h2>Overlap</h2><p class="hint">Two measures, chosen with "Measure": the overlap %, the share of the country–sector combinations where at least one of two institutions is active in which both are; and the number of projects that a source states both fund. The diagonal marks each institution. Click a cell for the shared countries and sectors and the projects both finance.</p>
-    <h3>Co-financed projects (${D.cofin.length})</h3><p class="hint">Only projects where a source states that two or more European institutions fund the same project: the publisher's own IATI record naming another institution as a funder, the Commission's list of blending operations (EU grant and lead finance institution), or the EBRD's project page. Similar titles, shared places or shared sectors are never counted. The statement and its source are shown with each project.</p>` + D.cofin.slice(0, 25).map(cofinHtml).join("");
+    <h3>Co-financed projects (${D.cofin.length})</h3><p class="hint">Only projects where a source states that two or more European institutions fund the same project: the publisher's own IATI record naming another institution as a funder, the Commission's list of blending operations (EU grant and lead finance institution), or the EBRD's project page. Similar titles, shared places or shared sectors are never counted. The statement and its source are shown with each project.</p>` + D.cofin.map(cofinHtml).join("") +
+    (D.cofin_check && D.cofin_check.length ? `<h3>Statements to check (${D.cofin_check.length})</h3><p class="hint">Sentences found by the tracker's monthly reading of project documents (EIB pages and data sheets, AFD project sheets, DFI project pages) that name another European institution with a co-financing phrase. They do <b>not</b> count until checked: open the source, then write "yes" or "no" in the first column of data/network/cofinancing_to_check.csv in the tracker's repository.</p>` +
+      D.cofin_check.map(c => `<div class="deal"><b>${esc(shortName(instName(c.i)))} + ${esc(shortName(instName(c.cf)))}</b>: ${esc(c.t)}<div class="meta">${esc(c.k)}: “${esc(c.q)}” <a href="${esc(c.u)}" target="_blank" rel="noopener">source</a></div></div>`).join("") : "");
 }
 ovlIntro();
 
@@ -1760,7 +1794,7 @@ bundle = {"generated": generated, "built": TODAY.isoformat(), "site": TRACKER_SI
           "inst": {k: {"n": v["name"], "t": v["type"], "ms": v["member_state"], "tr": v.get("transparency", "")} for k, v in INST.items()},
           "countries": {k: {"n": v["name"], "u": v.get("union", "")} for k, v in COUNTRIES.items()},
           "nodes": list(nodes.values()), "links": [{"s": a, "t": b, **v} for (a, b), v in links.items()],
-          "deals": list(deals.values()), "csec": csec, "ebrd": {"share": EBRD_EU_SHARE, "src": EBRD_SHARE_SRC}, "contracts": contracts, "mjac": mjac, "mco": mco, "pairn": pairn, "top": top, "matrix": matrix, "pairs": pair_detail, "cofin": cofin[:150],
+          "deals": list(deals.values()), "csec": csec, "ebrd": {"share": EBRD_EU_SHARE, "src": EBRD_SHARE_SRC}, "contracts": contracts, "mjac": mjac, "mco": mco, "pairn": pairn, "top": top, "matrix": matrix, "pairs": pair_detail, "cofin": cofin, "cofin_check": to_check,
           "years": years, "timeline": timeline, "events": events, "warnings": warnings, "review": review}
 d3 = REF / "d3.min.js"
 if not d3.exists():
