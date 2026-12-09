@@ -1,1782 +1,3285 @@
-"""EU-CFA Network tracker: network, overlap and events views built from the EU-CFA Public finance tracker's data.
+"""EU public financial institutions in the WAEMU - complete tracker in one file.
 
-Run:  python network.py
-Reads the tracker's data (TRACKER_DATA_URL below, or data/tracker.json) and data/events.csv; writes site/index.html.
+Run everything:      python tracker.py
+Run some steps only: python tracker.py eib normalize build
+Steps: reference iati iati_regional proparco bio wp eib cofides noneu oeeb eutf edfimc normalize build
 """
-import csv, json, re, pathlib, urllib.request, datetime, unicodedata, collections
-
-# ---------------------------------------------------------------- settings you can edit
-# Address of your EU-CFA Public finance tracker website, for example "https://yourname.github.io/EU-WAEMU-PFI-TRACKER/".
-# This one setting connects the two sites: the network then reads the tracker's own data file (published next to its page)
-# at every build, so both sites always show the same totals.
-TRACKER_SITE_URL = ""
-# Optional: a different address for the tracker's data file. Leave empty to use TRACKER_SITE_URL + "tracker.json".
-TRACKER_DATA_URL = ""
-
+import os, sys, csv, json, pathlib, datetime
 ROOT = pathlib.Path(__file__).resolve().parent
-# Placed in the tracker's repository (next to tracker.py), the network is built in the same run from the tracker's own data
-# and published at the tracker's address + "network/": always in sync, nothing to configure.
-IN_TRACKER = (ROOT / "tracker.py").exists() and (ROOT / "data" / "tracker.json").exists()
-if IN_TRACKER:
-    DATA, SITE, REF = ROOT / "data" / "network", ROOT / "site" / "network", ROOT / "ref" / "network"
-    TRACKER_FILE = ROOT / "data" / "tracker.json"
-else:
-    DATA, SITE, REF = ROOT / "data", ROOT / "site", ROOT / "ref"
-    TRACKER_FILE = DATA / "tracker.json"
-for d in (DATA, SITE, REF):
-    d.mkdir(parents=True, exist_ok=True)
-UA = {"User-Agent": "Mozilla/5.0 (EU-CFA network tracker)"}
-TODAY = datetime.date.today()
-warnings = []
+os.chdir(ROOT)
+for _d in ["raw/iati", "raw/proparco", "raw/bio", "raw/deg", "raw/finnfund", "raw/ifu", "raw/eib", "raw/cofides", "raw/nonEU", "raw/oeeb", "raw/iati_regional", "raw/eutf", "raw/edfimc", "ref", "data", "site"]:
+    (ROOT / _d).mkdir(parents=True, exist_ok=True)
 
-# ---------------------------------------------------------------- 1. load the tracker's data
-def get(url, timeout=120):
-    return urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=timeout).read()
+def step_reference():
+    """Download reference files: DEG CSV, ECB FX rates, IATI sector codes, world map shapes."""
+    import pathlib, urllib.request
+    ROOT = pathlib.Path(__file__).parent
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    def dl(url, path):
+        path = ROOT / path; path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=180).read())
+        print("saved", path)
+    dl("https://deginvest-investments.de/deginvest.csv", "raw/deg/deginvest.csv")
+    dl("https://iatistandard.org/reference_downloads/203/codelists/downloads/clv3/json/en/Sector.json", "ref/Sector.json")
+    for c in ["USD", "GBP", "CHF", "ZAR", "JPY", "SEK", "DKK", "NOK"]:
+        dl(f"https://data-api.ecb.europa.eu/service/data/EXR/M.{c}.EUR.SP00.A?format=csvdata&startPeriod=1995-01", f"ref/ecb_{c}.csv")
+    if not (ROOT / "ref/countries-110m.json").exists():
+        dl("https://cdn.jsdelivr.net/npm/world-atlas@2.0.2/countries-110m.json", "ref/countries-110m.json")
+    # Map libraries, embedded into the page at build time so visitors never need to reach an outside server
+    for name, url in [("topojson-client.min.js", "https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"),
+                      ("globe.gl.min.js", "https://cdn.jsdelivr.net/npm/globe.gl@2.46.2/dist/globe.gl.min.js")]:
+        if not (ROOT / "ref" / name).exists():
+            dl(url, f"ref/{name}")
 
-DATA_URL = "" if IN_TRACKER else (TRACKER_DATA_URL or (TRACKER_SITE_URL.rstrip("/") + "/tracker.json" if TRACKER_SITE_URL else ""))
-data_status = "live" if IN_TRACKER else "saved"          # "live" when this build reads the tracker's current data
-if IN_TRACKER:
-    print("built inside the tracker repository from", TRACKER_FILE)
-elif DATA_URL:
-    try:
-        raw = get(DATA_URL)
-        json.loads(raw)
-        (DATA / "tracker.json").write_bytes(raw)
-        data_status = "live"
-        print("downloaded tracker data from", DATA_URL)
-    except Exception as e:
-        warnings.append(f"Could not download the tracker data from {DATA_URL} ({e}); the last saved copy is used, so totals may differ from the tracker.")
-else:
-    warnings.append("Not connected to the tracker: set TRACKER_SITE_URL in network.py. Until then a saved copy of the tracker data is used, so totals may differ from the tracker.")
-if not TRACKER_FILE.exists():
-    raise SystemExit("No tracker data: set TRACKER_DATA_URL in network.py or upload data/tracker.json")
+def step_iati():
+    """Fetch full IATI XML (via d-portal, no API key) for target publishers x WAEMU countries."""
+    import urllib.request, urllib.parse, pathlib, time
+    WAEMU = ["BJ","BF","CI","GW","ML","NE","SN","TG","CM","CF","TD","CG","GQ","GA"]  # WAEMU + CEMAC (Franc Zone, without the Comoros)
+    PUBLISHERS = {
+     "FR-3":"AFD group", "NL-KVK-27078545":"FMO", "XM-DAC-918-3":"EIB",
+     "XI-IATI-EBRD":"EBRD", "NL-KVK-33226495":"Atradius DSB",
+     "NL-KVK-83517626":"Invest International", "NL-KVK-61172863":"DGGF Lokaal MKB",
+     "DE-1":"BMZ (filtered to KfW later)",
+     "XI-IATI-EC_INTPA":"European Commission DG INTPA",
+     "XM-DAC-46002":"African Development Bank Group (non-EU comparison)", "XM-DAC-903":"IFC (non-EU comparison)",
+     "XI-IATI-EC_ECHO":"EU humanitarian aid", "XI-IATI-EC_FPI":"EU foreign policy instruments", "XI-IATI-WBTF":"World Bank trust funds (EU-financed kept)",
+    }
+    def main():
+      out = pathlib.Path("raw/iati")
+      for ref in PUBLISHERS:
+        for cc in WAEMU:
+            q = urllib.parse.urlencode({"from":"act,country","reporting_ref":ref,"country_code":cc,"limit":-1})
+            f = out/f"{ref}_{cc}.xml"
+            try:
+                data = urllib.request.urlopen(f"https://d-portal.org/q.xml?{q}", timeout=180).read()
+                f.write_bytes(data); print(ref, cc, len(data))
+            except Exception as e: print("ERR", ref, cc, e)
+            time.sleep(0.3)
+    main()
+    """Fetch d-portal's pre-computed EUR commitment/spend per activity and country share."""
+    import json, urllib.request, urllib.parse, pathlib
+    rows=[]
+    for ref in PUBLISHERS:
+        for cc in WAEMU:
+            q=urllib.parse.urlencode({"from":"act,country","reporting_ref":ref,"country_code":cc,"limit":-1,
+               "select":"aid,commitment_eur,spend_eur,country_code,country_percent,status_code"})
+            rows+=json.load(urllib.request.urlopen(f"https://d-portal.org/q.json?{q}",timeout=120))["rows"]
+    json.dump(rows,open("raw/iati_amounts.json","w")); print(len(rows))
 
-# ---------------------------------------------------------------- 1b. synchronisation with the tracker
-# The automation checks every day. A scheduled check rebuilds only if the tracker's data has changed since the last build
-# (or the last build is more than 31 days old, to refresh the AFD contracts, EBRD pages and event links).
-# A commit or a manual run always rebuilds.
-import hashlib, os, sys
-_state = DATA / "last_build.json"
-_hash = hashlib.sha256(TRACKER_FILE.read_bytes()).hexdigest()
-_prev = json.load(open(_state)) if _state.exists() else {}
-_age = (TODAY - datetime.date.fromisoformat(_prev["built"])).days if _prev.get("built") else 999
-if os.environ.get("GITHUB_EVENT_NAME") == "schedule" and _prev.get("hash") == _hash and _age < 31 and (SITE / "index.html").exists():
-    print(f"Tracker data unchanged since the last build ({_prev.get('generated')}); nothing to rebuild.")
-    sys.exit(0)
-T = json.load(open(TRACKER_FILE, encoding="utf-8"))
-generated = T.get("generated", "")
+def step_proparco():
+    """Scrape Proparco's public project list (paged HTML) -> raw/proparco/projects.json"""
+    import re, json, time, urllib.request, html as H
+    UA={"User-Agent":"Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    def get(p):
+        r=urllib.request.Request(f"https://www.proparco.fr/en/projects/list?page={p}",headers=UA)
+        return urllib.request.urlopen(r,timeout=60).read().decode("utf-8","replace")
+    card=re.compile(r'<h3 class="fr-card__title">\s*<a href="([^"]+)"[^>]*>(.*?)</a>(.*?)(?=<h3 class="fr-card__title">|<nav|$)',re.S)
+    def clean(s): return H.unescape(re.sub(r"\s+"," ",re.sub("<[^>]+>"," ",s))).strip()
+    out=[]; p=0
+    while True:
+        h=get(p); cards=card.findall(h)
+        if not cards: break
+        for href,title,body in cards:
+            tags=[clean(t) for t in re.findall(r'class="fr-tag">(.*?)</p>',body,re.S)]
+            det=[clean(d) for d in re.findall(r'class="fr-card__detail[^"]*">(.*?)</p>',body,re.S)]
+            year=next((d for d in det if re.fullmatch(r"\d{4}",d)),None)
+            amt=next((d for d in det if "Financing amount" in d),None)
+            ctry=next((d for d in det if d not in (year,amt)),None)
+            out.append({"url":"https://www.proparco.fr"+href,"title":clean(title),"tags":tags,"year":year,
+                        "countries":ctry,"amount_raw":amt})
+        p+=1; time.sleep(0.5)
+    json.dump(out,open("raw/proparco/projects.json","w"),ensure_ascii=False,indent=0)
+    print(p,"pages",len(out),"projects")
+    """Fetch Proparco detail pages for WAEMU-related (or possibly truncated) cards and extract labelled fields."""
+    import json,re,urllib.request,time,html as H
+    W=["Benin","Burkina Faso","Côte d'Ivoire","Guinea-Bissau","Mali","Niger","Senegal","Togo","Cameroon","Central African Republic","Chad","Congo","Equatorial Guinea","Gabon"]
+    LABELS=["Financing tool","Financing amount (Euro)","Financing details","Customer","Type of customer",
+            "Country of headquarters","Project number","Environmental and social ranking"]
+    UA={"User-Agent":"Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    def txt(url):
+        h=urllib.request.urlopen(urllib.request.Request(url,headers=UA),timeout=60).read().decode("utf-8","replace")
+        return H.unescape(re.sub(r"\s+"," ",re.sub("<[^>]+>"," ",h)))
+    def fields(t):
+        f={}
+        for i,l in enumerate(LABELS):
+            m=re.search(re.escape(l)+r" (.*?)(?= "+"| ".join(map(re.escape,LABELS+["Download the report","This information is given"]))+r" )",t)
+            if m: f[l]=m.group(1).strip()[:300]
+        m=re.search(r"Country (.*?) Financing tool",t)
+        if m: f["Countries_full"]=m.group(1).strip()[-400:]
+        return f
+    d=json.load(open("raw/proparco/projects.json"))
+    n=0
+    for x in d:
+        c=x.get("countries") or ""
+        if any(w in c for w in W) or c.count(",")>=5:
+            if "fields" in x: continue
+            try: x["fields"]=fields(x.pop("detail_text",None) or txt(x["url"])); n+=1
+            except Exception as e: x["detail_error"]=str(e)
+            if n % 20 == 0:  # save progress so an interrupted run can resume
+                json.dump(d,open("raw/proparco/projects.json","w"),ensure_ascii=False,indent=0)
+            time.sleep(0.3)
+    json.dump(d,open("raw/proparco/projects.json","w"),ensure_ascii=False,indent=0); print("details",n)
 
-# ---------------------------------------------------------------- 2. scope: EU public financial institutions and EU-financed World Bank trust funds
-INCLUDED_TYPES = {"DFI", "Bilateral development bank", "NPB", "ECA", "EU institution", "World Bank trust fund", "Multilateral"}
-EBRD_EU_SHARE = 0.544   # EU (3.03%), EIB (3.03%) and EU27 member states (ca. 48.4%): European Commission, COM(2024)42
-EBRD_SHARE_SRC = "https://eumonitor.eu/9353000/1/j4nvirkkkr58fyw_j9vvik7m1c3gyxp/vma3gbgih4zm"
-INST = {i["institution_id"]: i for i in T["institutions"] if i["type"] in INCLUDED_TYPES}
-COUNTRIES = T["countries"]
-MS_NAMES = {"FR": "France", "DE": "Germany", "NL": "Netherlands", "BE": "Belgium", "FI": "Finland", "DK": "Denmark", "SE": "Sweden",
-            "AT": "Austria", "ES": "Spain", "IT": "Italy", "PT": "Portugal", "PL": "Poland", "CZ": "Czechia", "SK": "Slovakia",
-            "HR": "Croatia", "GR": "Greece", "SI": "Slovenia", "HU": "Hungary", "RO": "Romania", "BG": "Bulgaria", "EE": "Estonia",
-            "LV": "Latvia", "LT": "Lithuania", "IE": "Ireland", "LU": "Luxembourg", "EU": "European Union", "WBTF": "World Bank trust funds"}
-inv_by_id = {i["investment_id"]: i for i in T["investments"] if i["institution_id"] in INST}
+def step_bio():
+    """BIO (Belgium): list investments per WAEMU country via the site's filter, then read each detail page."""
+    import re,json,time,urllib.request,urllib.parse,html as H
+    UA={"User-Agent":"Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    C={"BJ":359,"BF":371,"CI":390,"GW":259517,"ML":473,"NE":497,"SN":530,"TG":558,
+       "CM":374,"CF":259502,"TD":259511,"CG":259513}  # BIO has no filter for Equatorial Guinea or Gabon
+    def get(u): return urllib.request.urlopen(urllib.request.Request(urllib.parse.quote(u,safe=":/?=&%[]"),headers=UA),timeout=60).read().decode("utf-8","replace")
+    def clean(s): return H.unescape(re.sub(r"\s+"," ",re.sub("<[^>]+>"," ",s))).strip()
+    links={}
+    for cc,v in C.items():
+        p=1
+        while True:
+            h=get(f"https://www.bio-invest.be/en/investments{'/p'+str(p) if p>1 else ''}?country%5B0%5D={v}")
+            L={l for l in re.findall(r'href="(https://www\.bio-invest\.be/en/investments/[^"?#]+)"',h) if not re.search(r"/p\d+$",l)}
+            new=[l for l in L if l not in links or cc not in links[l]]
+            for l in L: links.setdefault(l,set()).add(cc)
+            if not new or p>40: break
+            p+=1
+    out=[]
+    for url,ccs in links.items():
+        t=clean(get(url)); time.sleep(0.3)
+        out.append({"url":url,"countries_filter":sorted(ccs),"text":t[:12000]})
+    json.dump(out,open("raw/bio/projects.json","w"),ensure_ascii=False)
+    print(len(out),"BIO investments",{cc:sum(cc in x["countries_filter"] for x in out) for cc in C})
 
-# deals with their Franc Zone allocations
-deals = {}
-for a in T["allocations"]:
-    inv = inv_by_id.get(a["investment_id"])
-    if not inv:
-        continue
-    d = deals.setdefault(inv["investment_id"], {"id": inv["investment_id"], "i": inv["institution_id"], "t": inv["title"][:160],
-                                                "y": inv.get("year") or "", "n": inv.get("instrument", ""), "s": inv.get("sector_broad", ""),
-                                                "u": inv.get("source_url", ""), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "gu": inv.get("efsd_guarantee", ""), "v": 0.0, "c": [], "e": False})
-    if inv.get("cofunders") and "cf" not in d:
-        d["cf"] = inv["cofunders"]; d["cp"] = inv.get("cofund_project") or inv["investment_id"]
-    d["v"] += a.get("amount_attributed_eur") or 0
-    d["c"].append(a["country"])
-    if a.get("attribution_method") == "equal_split_estimate":
-        d["e"] = True
-deals = {k: v for k, v in deals.items()}
+def step_wp():
+    """Generic WordPress REST fetcher for DFIs that publish portfolios as WP post types (Finnfund, IFU)."""
+    import json,urllib.request,re,unicodedata,pathlib
+    UA={"User-Agent":"Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    WAEMU={"BJ":["benin","bénin"],"BF":["burkina"],"CI":["ivoire","divoire","ivory","elfenben\\w*"],"GW":["bissau"],
+           "ML":["mali"],"NE":["niger"],"SN":["senegal","sénégal"],"TG":["togo"],
+           "CM":["cameroon","cameroun","kamerun"],"CF":["central african"],"TD":["chad","tchad"],"GQ":["equatorial guinea"],"GA":["gabon"],
+           "CG":["republic of congo","congo-brazzaville","congo brazzaville"]}
+    SITES={"finnfund":("https://www.finnfund.fi","venture","country"),
+           "ifu":("https://impactfund.dk","investment","region")}
+    def g(u):
+        r=urllib.request.urlopen(urllib.request.Request(u,headers=UA),timeout=90)
+        return json.load(r), int(r.headers.get("X-WP-TotalPages",1))
+    def terms(base,tax):
+        out,p=[],1
+        while True:
+            d,tp=g(f"{base}/wp-json/wp/v2/{tax}?per_page=100&page={p}"); out+=d
+            if p>=tp: return out
+            p+=1
+    def match(name):
+        n=unicodedata.normalize("NFKD",name.lower())
+        if "democratic" in n or "demokratiske" in n:
+            return []  # never the DR Congo
+        return [cc for cc,keys in WAEMU.items() if any(re.search(r"\b"+k+r"\b",n) for k in keys)]
+    for key,(base,ptype,tax) in SITES.items():
+        T=terms(base,tax); tid={t["id"]:t["name"] for t in T}
+        ids=[t["id"] for t in T if match(t["name"])]
+        posts,p={},1
+        while True:
+            d,tp=g(f"{base}/wp-json/wp/v2/{ptype}?{tax}={','.join(map(str,ids))}&per_page=100&page={p}&_embed=wp:term")
+            for x in d: posts[x["id"]]=x
+            if p>=tp: break
+            p+=1
+        pathlib.Path(f"raw/{key}").mkdir(exist_ok=True)
+        json.dump({"terms":tid,"posts":list(posts.values())},open(f"raw/{key}/posts.json","w"),ensure_ascii=False)
+        print(key,"WAEMU terms:",[tid[i] for i in ids],"posts:",len(posts))
 
-# ---------------------------------------------------------------- 2b. EBRD: which projects involve EU or member-state money (from the EBRD's project summary pages)
-EU_ACTORS = [("eu-intpa", r"European Union|\bEU\b|EU's|Africa Investment Platform|\bAIP\b|EFSD|Global Gateway|European Commission|Team Europe"),
-             ("eib", r"European Investment Bank|\bEIB\b"), ("afd", r"Agence Fran[cç]aise|\bAFD\b"), ("proparco", r"Proparco"),
-             ("kfw-db", r"\bKfW\b"), ("deg", r"\bDEG\b"), ("fmo", r"\bFMO\b"), ("bio", r"\bBIO\b"), ("finnfund", r"Finnfund"),
-             ("swedfund", r"Swedfund"), ("ifu", r"\bIFU\b|Impact Fund Denmark"), ("cofides", r"COFIDES"), ("oeeb", r"OeEB")]
-MONEY = re.compile(r"co-?financ|grant|loan|fund|financ|guarantee|provided|contribut|blend|investment from|support from|alongside|parallel", re.I)
-STANDARD_ONLY = re.compile(r"Directive|Taxonomy|Best Available|in line with the requirements|EU standards|EU requirements|EU regulation", re.I)
-psd_cache = DATA / "ebrd_psd.json"
-psd = json.load(open(psd_cache, encoding="utf-8")) if psd_cache.exists() else {}
-def html_text(s):
-    return re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", s, flags=re.S)))
-for d in deals.values():
-    if d["i"] != "ebrd":
-        continue
-    m = re.search(r"EBRD-(\d+)", d["id"])
-    if not m:
-        continue
-    pid = m.group(1)
-    try:
-        t = html_text(get(f"https://www.ebrd.com/work-with-us/projects/psd/{pid}.html", 60).decode("utf-8", "replace"))
-        import html as _h
-        t = _h.unescape(t)
-        start = t.find("Project Description")            # read only the project's own text, not the site's menus
-        t = t[start:] if start >= 0 else ""
-        found = {}
-        for sent in re.split(r"(?<=[.;])\s+", t):
-            if len(sent) > 450 or not MONEY.search(sent) or STANDARD_ONLY.search(sent):
+def step_eib():
+    """EIB signed loans in WAEMU countries, from the JSON API behind eib.org/en/projects/loans."""
+    import json, time, urllib.request, pathlib
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)", "Accept": "application/json"}
+    BASE = ("https://www.eib.org/provider-eib-plr/app/loans/list?sortColumn=loanParts.loanPartStatus.statusDate"
+            "&sortDir=desc&itemPerPage=100&pageable=true&language=EN&defaultLanguage=EN&orCountries=true")
+    pathlib.Path("raw/eib").mkdir(parents=True, exist_ok=True)
+    out = {}
+    for cc in ["BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "CM", "CF", "TD", "CG", "GQ", "GA"]:
+        page = 0
+        while True:
+            r = urllib.request.Request(f"{BASE}&countries={cc}&pageNumber={page}", headers=UA)
+            d = json.load(urllib.request.urlopen(r, timeout=90))
+            for item in d.get("data") or []:
+                out.setdefault(item["id"], item)
+            if (page + 1) * 100 >= d.get("totalItems", 0):
+                break
+            page += 1
+            time.sleep(0.5)
+        print(cc, d.get("totalItems"))
+    json.dump(list(out.values()), open("raw/eib/loans.json", "w"), ensure_ascii=False)
+    print(len(out), "unique EIB projects")
+    # Regional loans: Regional - Africa (A1), West Africa (A2), Central Africa (A4)
+    reg = {}
+    for code in ["A1", "A2", "A4"]:
+        page = 0
+        while True:
+            r = urllib.request.Request(f"{BASE}&countries={code}&pageNumber={page}", headers=UA)
+            d = json.load(urllib.request.urlopen(r, timeout=90))
+            for item in d.get("data") or []:
+                item["_region"] = code
+                reg.setdefault(item["id"], item)
+            if (page + 1) * 100 >= d.get("totalItems", 0):
+                break
+            page += 1
+            time.sleep(0.5)
+    json.dump(list(reg.values()), open("raw/eib/regional.json", "w"), ensure_ascii=False)
+    print(len(reg), "EIB regional African loans")
+
+def step_cofides():
+    """COFIDES (Spain): project list filtered by WAEMU country (plain HTML, no JavaScript needed)."""
+    import re, json, html as H, urllib.request, pathlib, time
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    pathlib.Path("raw/cofides").mkdir(parents=True, exist_ok=True)
+    out = []
+    for cc in ["BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "CM", "CF", "TD", "CG", "GQ", "GA"]:
+        url = f"https://www.cofides.es/en/projects?field_direccion_country_code={cc}&field_sector_target_id=All"
+        s = urllib.request.urlopen(urllib.request.Request(url, headers=UA), timeout=90).read().decode("utf-8", "replace")
+        t = H.unescape(re.sub(r"\s+", " ", re.sub("<[^>]+>", "\n", re.sub(r"<script.*?</script>|<style.*?</style>", "", s, flags=re.S))))
+        i, j = t.find("Textile - Footwear Transport"), t.find("Paseo de la Castellana")
+        block = t[i + 28:j] if i > 0 and j > i else ""
+        for m in re.finditer(r"(.+?) Activity: (.+?) Sector: (.+?) Instrument: (.+?) Country: (.+?)(?= [A-Z0-9][^:]{2,80} Activity:|$)", block.strip()):
+            out.append({"cc": cc, "name": m.group(1).strip(), "activity": m.group(2).strip(), "sector": m.group(3).strip(),
+                        "instrument": m.group(4).strip(), "country": m.group(5).strip(), "url": url})
+        time.sleep(0.5)
+    json.dump(out, open("raw/cofides/projects.json", "w"), ensure_ascii=False, indent=0)
+    print(len(out), "COFIDES projects in WAEMU")
+
+def step_noneu():
+    """Non-EU comparison layer: World Bank (IBRD/IDA) projects API and AIIB project list.
+    AfDB (incl. African Development Fund) and IFC come through the IATI step."""
+    import json, re, time, urllib.request, pathlib
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    pathlib.Path("raw/nonEU").mkdir(parents=True, exist_ok=True)
+    def get(u): return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=120).read()
+    wb = []
+    for cc in ["BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "CM", "CF", "TD", "CG", "GQ", "GA"]:
+        start = 0
+        while True:
+            d = json.loads(get("https://search.worldbank.org/api/v2/projects?format=json&countrycode_exact=" + cc +
+                               f"&rows=200&os={start}&fl=id,project_name,totalamt,boardapprovaldate,sector1,mjsector1Name,status,url,lendinginstr"))
+            rows = list((d.get("projects") or {}).values())
+            for r in rows:
+                r["cc"] = cc
+            wb += rows
+            start += 200
+            if start >= int(d.get("total", 0)) or not rows:
+                break
+            time.sleep(0.3)
+    json.dump(wb, open("raw/nonEU/worldbank.json", "w"), ensure_ascii=False)
+    js = get("https://www.aiib.org/en/projects/list/.content/all-projects-data.js").decode("utf-8", "replace")
+    aiib = []
+    for m in re.finditer(r"\{[^{}]*\"economy\"[^{}]*\}", js):
+        try:
+            aiib.append(json.loads(m.group(0)))
+        except ValueError:
+            pass
+    json.dump(aiib, open("raw/nonEU/aiib.json", "w"), ensure_ascii=False)
+    print(len(wb), "World Bank projects;", len(aiib), "AIIB projects (all countries)")
+
+def step_oeeb():
+    """OeEB (Austria): read every project page and keep those that name a Franc Zone country (often regional funds)."""
+    import re, json, time, html as H, urllib.request, pathlib
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    BASE = "https://oe-eb.at"
+    pathlib.Path("raw/oeeb").mkdir(parents=True, exist_ok=True)
+    def get(u): return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=60).read().decode("utf-8", "replace")
+    def text(h): return H.unescape(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", h, flags=re.S))))
+    links = sorted(set(re.findall(r'href="(/en/our-projects/projects-at-a-glance/[^"#?]+\.html)"', get(BASE + "/en/our-projects/projects-at-a-glance.html"))))
+    FZ = re.compile(r"Benin|Burkina|C[oô]te d.?Ivoire|Ivory Coast|Guinea-Bissau|\bMali\b|\bNiger\b|Senegal|\bTogo\b|Cameroon|Central African Rep|\bChad\b|Republic of (the )?Congo|Congo-Brazzaville|Equatorial Guinea|\bGabon\b|West Africa|Central Africa|WAEMU|UEMOA|CEMAC", re.I)
+    out = []
+    for l in links:
+        try:
+            t = text(get(BASE + l))
+        except Exception as e:
+            print("skip", l, e); continue
+        i = t.find("Project name"); body = t[max(0, i - 2500):i + 3000] if i > 0 else t[:6000]
+        if not FZ.search(body):
+            continue
+        fields = {}
+        for lab in ["Project name", "Country", "Region", "Sector", "Service", "OeEB project volume", "Fund domicile", "Project partner(s)"]:
+            m = re.search(re.escape(lab) + r" \| (.*?) \|", body) or re.search(re.escape(lab) + r" (.+?)(?= (?:Project name|Country|Region|Sector|Service|OeEB project volume|International climate|Additionality|Fund domicile|Project partner)|$)", body)
+            if m: fields[lab] = m.group(1).strip()[:200]
+        d = re.search(r"In (January|February|March|April|May|June|July|August|September|October|November|December) (\d{4})", body)
+        out.append({"url": BASE + l, "fields": fields, "date": f"{d.group(2)}-{['January','February','March','April','May','June','July','August','September','October','November','December'].index(d.group(1))+1:02d}" if d else "",
+                    "text": body[:2500]})
+        time.sleep(0.2)
+    json.dump(out, open("raw/oeeb/projects.json", "w"), ensure_ascii=False, indent=0)
+    print(len(links), "OeEB project pages read;", len(out), "mention a Franc Zone country or region")
+
+def step_iati_regional():
+    """IATI regional activities: Africa-wide, Sub-Saharan, West and Central African operations of the same publishers.
+    d-portal cannot filter by region, so each publisher is read page by page and only African regional activities are kept."""
+    import sys, json, time, urllib.request, urllib.parse, pathlib
+    from lxml import etree
+    PUBLISHERS = ["FR-3", "DE-1", "XI-IATI-EC_INTPA", "NL-KVK-27078545", "NL-KVK-83517626", "NL-KVK-61172863", "NL-KVK-33226495", "XI-IATI-EBRD"]
+    AFRICA_REGIONS = {"298": "Africa", "289": "Sub-Saharan Africa", "1030": "West Africa", "1028": "Central Africa"}
+    out_dir = pathlib.Path("raw/iati_regional"); out_dir.mkdir(parents=True, exist_ok=True)
+    PAGE = 500
+    def run(ref, start=0, stop=None, budget=None):
+        t0 = time.time(); off = start; kept = 0
+        f = out_dir / f"{ref}.xml"
+        keep = {}
+        if start and f.exists():
+            for a in etree.parse(str(f)).getroot():
+                keep[a.findtext("iati-identifier")] = a
+        while True:
+            q = urllib.parse.urlencode({"from": "act", "reporting_ref": ref, "limit": PAGE, "offset": off, "orderby": "aid"})
+            data = urllib.request.urlopen(f"https://d-portal.org/q.xml?{q}", timeout=300).read()
+            root = etree.fromstring(data)
+            acts = root.findall(".//iati-activity")
+            for a in acts:
+                regions = [r.get("code") for r in a.findall("recipient-region") if (r.get("vocabulary") in (None, "", "1"))]
+                if any(r in AFRICA_REGIONS for r in regions):
+                    keep[a.findtext("iati-identifier")] = a
+            off += PAGE
+            if len(acts) < PAGE or (stop and off >= stop) or (budget and time.time() - t0 > budget):
+                break
+        root_out = etree.Element("iati-activities")
+        for a in keep.values():
+            root_out.append(a)
+        f.write_bytes(etree.tostring(root_out))
+        done = len(acts) < PAGE
+        print(f"{ref}: read up to offset {off}, {len(keep)} African regional activities kept{'' if done else ' (continue from ' + str(off) + ')'}", flush=True)
+        return off, done
+    ARGS = sys.argv[1:] if sys.argv[0].endswith("fetch_iati_regional.py") else []
+    if ARGS:  # python fetch_iati_regional.py REF START BUDGET_SECONDS (used to resume long downloads)
+        run(ARGS[0], int(ARGS[1]), budget=float(ARGS[2]) if len(ARGS) > 2 else None)
+    else:
+        for ref in PUBLISHERS:
+            run(ref)
+
+def step_eutf():
+    """EU Emergency Trust Fund for Africa: programmes in Franc Zone countries (Sahel & Lake Chad window).
+    Country pages list programmes; each programme page gives locations, EU contribution, duration, theme, partners and reference."""
+    import re, json, time, html as H, urllib.request, pathlib
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    BASE = "https://trust-fund-for-africa.europa.eu"
+    pathlib.Path("raw/eutf").mkdir(parents=True, exist_ok=True)
+    def get(u): return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=90).read().decode("utf-8", "replace")
+    def text(s): return H.unescape(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", s, flags=re.S))))
+    region = get(BASE + "/where-we-work/regions-countries/sahel-lake-chad_en")
+    country_pages = sorted(set(re.findall(r'href="(/where-we-work/regions-countries/sahel-lake-chad/[^"#?]+)"', region)))
+    FZ_SLUG = re.compile(r"burkina|cameroon|cameroun|chad|tchad|ivory|ivoire|mali|niger(?!ia)|senegal|guinea-bissau|guinee-bissau", re.I)
+    progs = {}
+    for cp in country_pages:
+        if not FZ_SLUG.search(cp.rsplit("/", 1)[-1]):
+            continue
+        s = get(BASE + cp)
+        for l in sorted(set(re.findall(r'href="(/our-programmes/[^"#?]+)"', s))):
+            progs.setdefault(l, set()).add(cp.rsplit("/", 1)[-1].replace("_en", ""))
+        time.sleep(0.3)
+    out = []
+    for link, pages in progs.items():
+        try:
+            raw = get(BASE + link)
+            t = text(raw)
+        except Exception as e:
+            print("skip", link, e); continue
+        h1 = re.search(r"<h1[^>]*>(.*?)</h1>", raw, re.S)
+        m = re.search(r"EU contribution\s*€\s*(\d{1,3}(?:[ .,\u00a0]\d{3})+|\d+)(?!\d)", t)
+        amount = float(re.sub(r"[^\d]", "", m.group(1))) if m else None
+        loc = re.search(r"Project locations\s+(.+?)\s+EU contribution", t)
+        dur = re.search(r"Project duration\s+(\d{1,2} \w+ (\d{4}))", t)
+        theme = re.search(r"Thematic\s+(.+?)\s+Partner", t)
+        partner = re.search(r"Partner\s+(.+?)\s+More news", t)
+        ref = re.search(r"t05-eutf-[a-z]+-[a-z]{2,3}-\d+", t, re.I)
+        title = re.search(r"Home\s+Our Programmes\s+(.+?)\s+(?:Summary|Main objectives|Programme)", t)
+        name = text(h1.group(1)) if h1 else (title.group(1) if title else link.rsplit("/", 1)[-1].replace("_en", "").replace("-", " "))
+        out.append({"url": BASE + link, "title": name.strip()[:250],
+                    "country_pages": sorted(pages), "locations": loc.group(1) if loc else "", "amount": amount,
+                    "start_year": dur.group(2) if dur else "", "theme": theme.group(1) if theme else "",
+                    "partner": partner.group(1)[:200] if partner else "", "ref": ref.group(0).upper() if ref else ""})
+        time.sleep(0.25)
+    json.dump(out, open("raw/eutf/programmes.json", "w"), ensure_ascii=False, indent=0)
+    print(len(country_pages), "country pages,", len(out), "EUTF programmes in Franc Zone countries")
+
+BLENDING_COFIN = []   # EU blending grants and their lead finance institutions (Commission's list)
+OECD_DONORS = ["4EU001", "FRA", "DEU", "NLD", "BEL", "ESP", "ITA", "PRT", "AUT", "DNK", "SWE", "FIN", "LUX", "IRL", "GRC"]
+
+
+def step_oecd():
+    """OECD Creditor Reporting System: project-level commitments 1999-2009 (current prices) from the EU institutions and
+    EU member states to the 14 Franc Zone countries. Used to fill the years before institutions published open data."""
+    import urllib.request, urllib.error, pathlib
+    out = pathlib.Path("raw/oecd")
+    out.mkdir(parents=True, exist_ok=True)
+    rec = "BEN+BFA+CIV+GNB+MLI+NER+SEN+TGO+CMR+CAF+TCD+COG+GNQ+GAB"
+    for d in OECD_DONORS:
+        url = (f"https://sdmx.oecd.org/dcd-public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.7/{d}.{rec}.....C.V.DD.."
+               f"?format=csvfilewithlabels&startPeriod=1999&endPeriod=2009")
+        try:
+            data = urllib.request.urlopen(urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0 (EU-CFA tracker; research)"}), timeout=300).read()
+            (out / f"crs_{d}.csv").write_bytes(data)
+            rows = data.count(b"\n") - 1
+            print(f"   OECD {d}: {rows} rows")
+        except urllib.error.HTTPError as e:
+            print(f"   OECD {d}: no records ({e.code})" if e.code == 404 else f"   OECD {d}: error {e.code}; last saved file kept")
+
+
+def step_edfimc():
+    """ElectriFI and AgriFI (EU-funded facilities managed by EDFI Management Company): projects in Franc Zone countries."""
+    import re, json, time, html as H, urllib.request, pathlib
+    UA = {"User-Agent": "Mozilla/5.0 (EU-PFI-WAEMU tracker; research)"}
+    pathlib.Path("raw/edfimc").mkdir(parents=True, exist_ok=True)
+    def get(u): return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=60).read().decode("utf-8", "replace")
+    def text(s): return H.unescape(re.sub(r"\s+", " ", re.sub("<[^>]+>", " ", re.sub(r"<script.*?</script>|<style.*?</style>", "", s, flags=re.S))))
+    FZ = r"Benin|Burkina|C[oô]te d.Ivoire|Ivory Coast|Guinea-Bissau|\bMali\b|\bNiger\b|Senegal|\bTogo\b|Cameroon|Central African|\bChad\b|\bCongo\b|Equatorial Guinea|Gabon"
+    out, seen = [], set()
+    for facility in ("electrifi", "agrifi"):
+        s = get(f"https://edfimc.eu/what-we-do/{facility}/")
+        for u, c in re.findall(r'<a[^>]+href="(https://edfimc\.eu/projects?/[^"]+)"[^>]*>(.*?)</a>', s, re.S):
+            card = text(c)
+            if u in seen or not re.search(FZ, card):
                 continue
-            for iid, rx in EU_ACTORS:
-                if re.search(rx, sent) and iid not in found:
-                    found[iid] = sent.strip()[:320]
-        psd[pid] = {"url": f"https://www.ebrd.com/work-with-us/projects/psd/{pid}.html", "eu": found, "checked": TODAY.isoformat()}
-    except Exception as e:
-        warnings.append(f"EBRD project page {pid} could not be read ({e}); the last saved reading is used.")
-    if pid in psd:
-        d["eu"] = psd[pid]["eu"]; d["psd"] = psd[pid]["url"]
-json.dump(psd, open(psd_cache, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+            seen.add(u)
+            t = text(get(u))
+            f = {}
+            for lab, nxt in [("Country", "Sector"), ("Sector", "Financial Facility"), ("Financial Facility", "Year of Investment"), ("Year of Investment", "Business Model|Status|Investment type"),
+                             ("Status", "Investment type"), ("Investment type", "EDFI MC|ElectriFI|AgriFI|The |This |[A-Z][a-z]+ is"), ("Financial Instrument", "Amount"), ("Amount", "Year")]:
+                m = re.search(re.escape(lab) + r"\s+(.+?)\s+(?:" + nxt + r")\b", t)
+                if m: f[lab] = m.group(1).strip()[:150]
+            name = re.search(r"Read more\s*$", card) and re.sub(r"\s*Read more\s*$", "", card)
+            out.append({"url": u, "facility": facility, "card": card, "fields": f, "name": u.rstrip("/").rsplit("/", 1)[-1].replace("-", " ")})
+            time.sleep(0.3)
+    json.dump(out, open("raw/edfimc/projects.json", "w"), ensure_ascii=False, indent=0)
+    print(len(out), "ElectriFI/AgriFI projects in Franc Zone countries")
 
-# ---------------------------------------------------------------- 3. network: nodes and weighted links
-nodes, links = {}, collections.defaultdict(lambda: {"v": 0.0, "n": 0})
-def node(nid, kind, label, **kw):
-    if nid not in nodes:
-        nodes[nid] = {"id": nid, "k": kind, "l": label, "v": 0.0, **kw}
-    return nodes[nid]
-for d in deals.values():
-    ins = INST[d["i"]]
-    node("i:" + d["i"], "institution", ins["name"], t=ins["type"], ms=ins["member_state"])
-    nodes["i:" + d["i"]]["v"] += d["v"]
-    share = d["v"] / max(1, len(d["c"]))
-    for cc in d["c"]:
-        node("c:" + cc, "country", COUNTRIES[cc]["name"], u=COUNTRIES[cc].get("union", ""))
-        nodes["c:" + cc]["v"] += share
-        l = links[("i:" + d["i"], "c:" + cc)]; l["v"] += share; l["n"] += 1
-    if d["s"]:
-        node("s:" + d["s"], "sector", d["s"])
-        nodes["s:" + d["s"]]["v"] += d["v"]
-        l = links[("i:" + d["i"], "s:" + d["s"])]; l["v"] += d["v"]; l["n"] += 1
-    if d["g"] and ins["type"] == "EU institution":  # EU money entrusted to an implementing agency
-        node("a:" + d["g"], "agency", d["g"], ms=d.get("gm", ""))
-        nodes["a:" + d["g"]]["v"] += d["v"]
-        l = links[("i:" + d["i"], "a:" + d["g"])]; l["v"] += d["v"]; l["n"] += 1
-for nid, n in list(nodes.items()):
-    if n["k"] == "institution" and n.get("ms"):
-        owner = "EU" if n["ms"] in ("WBTF", "INT") else n["ms"]   # World Bank trust funds and the EBRD hang off the EU, not a separate ball
-        node("m:" + owner, "memberstate", MS_NAMES.get(owner, owner))
-        share = EBRD_EU_SHARE if n["ms"] == "INT" else 1.0          # the EBRD: only the EU-held share of its capital (54.4%)
-        nodes["m:" + owner]["v"] += n["v"] * share
-        l = links[("m:" + owner, nid)]; l["v"] += n["v"] * share; l["n"] += 1
-        if n["ms"] == "INT":
-            l["own"] = round(EBRD_EU_SHARE * 100, 1)
-# each implementing agency belongs to a member state: a "belongs to" link without amount (the money it implements is EU money)
-for nid, n in list(nodes.items()):
-    if n["k"] == "agency" and n.get("ms") and n["ms"] != "EU":
-        node("m:" + n["ms"], "memberstate", MS_NAMES.get(n["ms"], n["ms"]))
-        links[("m:" + n["ms"], nid)]["n"] += 1
-# EBRD co-financing: a dashed link to each EU institution its project pages name as a source of money
-for d in deals.values():
-    for iid in (d.get("eu") or {}):
-        if ("i:" + iid) in nodes and "i:ebrd" in nodes:
-            l = links[("i:ebrd", "i:" + iid)]; l["n"] += 1; l["co"] = True
-# frameworks (programmes): participants and countries, no amounts added up
-for p in T.get("programmes", []):
-    fid = "f:" + p["programme_id"]
-    parts = [("i:" + x) if ("i:" + x) in nodes else ("m:" + x) if ("m:" + x) in nodes else None for x in p["participants"]]
-    parts = [x for x in parts if x]
-    ccs = ["c:" + c for c in p["countries"] if ("c:" + c) in nodes]
-    if not parts or not ccs:
-        continue
-    node(fid, "framework", p["name"][:90], fk=p["kind"], src=p.get("source_url", ""))
-    for x in parts:
-        links[(x, fid)]["n"] += 1
-    for c in ccs:
-        links[(fid, c)]["n"] += 1
+def step_normalize():
+    """Normalise all raw sources into the tracker data model.
 
-# euros each country receives per sector (shown when a country is clicked)
-csec = collections.defaultdict(lambda: collections.defaultdict(float))
-for d in deals.values():
-    if d["s"]:
-        for cc in d["c"]:
-            csec[cc][d["s"]] += d["v"] / max(1, len(d["c"]))
-csec = {cc: {k: round(v) for k, v in sorted(m.items(), key=lambda x: -x[1]) if v > 0} for cc, m in csec.items()}
+    Outputs (data/):
+      institutions.csv, investments.csv, investment_countries.csv, sources.csv, countries.csv
+      tracker.json  -> compact bundle read by the globe page
+    """
+    import csv, io, json, re, glob, datetime, html, pathlib, unicodedata
+    from lxml import etree
 
-# ---------------------------------------------------------------- 3b. contractors: European firms that won AFD-financed contracts
-# Source: AFD open data, "Liste des marchés financés par l'AFD avec la participation financière de l'Union européenne"
-AFD_CONTRACTS = ("https://opendata.afd.fr/api/explore/v2.1/catalog/datasets/"
-                 "liste-des-marches-finances-par-lafd-avec-la-participation-financiere-de-lunion-e/exports/json?limit=-1")
-try:
-    raw = get(AFD_CONTRACTS)
-    json.loads(raw)
-    (DATA / "afd_contracts.json").write_bytes(raw)
-except Exception as e:
-    warnings.append(f"Could not download AFD's contract list ({e}); the last saved copy is used.")
-EU_NAT = {"FRANCE": "FR", "FRANCAISE": "FR", "ALLEMAGNE": "DE", "ALLEMANDE": "DE", "BELGIQUE": "BE", "BELGE": "BE", "ESPAGNE": "ES", "ESPAGNOLE": "ES",
-          "ITALIE": "IT", "ITALIENNE": "IT", "PORTUGAL": "PT", "PORTUGAISE": "PT", "PAYS-BAS": "NL", "PAYS BAS": "NL", "NEERLANDAISE": "NL",
-          "LUXEMBOURG": "LU", "LUXEMBOURGEOISE": "LU", "AUTRICHE": "AT", "AUTRICHIENNE": "AT", "DANEMARK": "DK", "DANOISE": "DK", "SUEDE": "SE",
-          "SUEDOISE": "SE", "FINLANDE": "FI", "FINLANDAISE": "FI", "IRLANDE": "IE", "IRLANDAISE": "IE", "GRECE": "GR", "GRECQUE": "GR",
-          "POLOGNE": "PL", "POLONAISE": "PL", "REPUBLIQUE TCHEQUE": "CZ", "TCHEQUIE": "CZ", "SLOVAQUIE": "SK", "HONGRIE": "HU", "ROUMANIE": "RO",
-          "BULGARIE": "BG", "CROATIE": "HR", "SLOVENIE": "SI", "ESTONIE": "EE", "LETTONIE": "LV", "LITUANIE": "LT", "CHYPRE": "CY", "MALTE": "MT"}
-FZ_NAMES = [("BJ", r"benin"), ("BF", r"burkina"), ("CI", r"cote d.?ivoire"), ("GW", r"guinee[- ]bissau"), ("ML", r"\bmali\b"), ("NE", r"\bniger\b"),
-            ("SN", r"senegal"), ("TG", r"\btogo\b"), ("CM", r"cameroun"), ("CF", r"centrafrique|centrafricaine"), ("TD", r"tchad"),
-            ("GQ", r"guinee equatoriale"), ("GA", r"gabon"), ("CG", r"\bcongo\b")]
-def plain(t):
-    return unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode().upper().strip()
-def fz_code(country):
-    c = plain(country).lower()
-    if re.search(r"democratique|\brdc\b|kinshasa|conakry", c):
-        return None
-    if re.fullmatch(r"\s*guinee\s*", c):
-        return None
-    for cc, rx in FZ_NAMES:
-        if re.search(rx, c):
-            return cc
-    return None
-def contract_date(t):
-    m = re.search(r"(\d{4})-(\d{2})-(\d{2})", t or "") or None
-    if m:
-        return f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
-    m = re.search(r"(\d{2})/(\d{2})/(\d{4})", t or "")
-    return f"{m.group(3)}-{m.group(2)}-{m.group(1)}" if m else ""
-# European parent groups: subsidiaries and brand names that appear in contract awards -> (group, member state)
-PARENTS = [(r"EIFFAGE|CLEMESSY", "Eiffage", "FR"), (r"SOGEA|SATOM|VINCI|EUROVIA|CEGELEC|OMEXOM|ENTREPOSE", "Vinci (Sogea-Satom)", "FR"),
-           (r"\bSUEZ\b|DEGREMONT", "Suez", "FR"), (r"VEOLIA|\bOTV\b|\bSADE\b", "Veolia", "FR"), (r"BOUYGUES|\bCOLAS\b|\bETDE\b", "Bouygues (Colas)", "FR"),
-           (r"RAZEL|FAYAT", "Fayat (Razel-Bec)", "FR"), (r"\bENGIE\b|COFELY|INEO", "Engie", "FR"), (r"\bSPIE\b", "Spie", "FR"),
-           (r"SCHNEIDER", "Schneider Electric", "FR"), (r"SAGEMCOM", "Sagemcom", "FR"), (r"VERGNET", "Vergnet", "FR"), (r"\bEGIS\b", "Egis", "FR"),
-           (r"ARTELIA", "Artelia", "FR"), (r"\bSETEC\b", "Setec", "FR"), (r"\bBRL\b", "BRL Ingénierie", "FR"), (r"BOLLORE", "Bolloré", "FR"),
-           (r"\bRMT\b", "RMT Industrie & Elektrotechnik", "DE"), (r"SIEMENS", "Siemens", "DE"), (r"STRABAG", "Strabag", "AT"),
-           (r"BESIX", "Besix", "BE"), (r"JAN DE NUL", "Jan De Nul", "BE"), (r"\bDEME\b", "DEME", "BE"), (r"TRACTEBEL", "Tractebel (Engie)", "BE"),
-           (r"BOSKALIS", "Boskalis", "NL"), (r"VAN OORD", "Van Oord", "NL"), (r"HASKONING", "Royal HaskoningDHV", "NL"), (r"ARCADIS", "Arcadis", "NL"),
-           (r"\bSENER\b", "Sener", "ES"), (r"ELECNOR", "Elecnor", "ES"), (r"ISOLUX", "Isolux Corsán", "ES"),
-           (r"SALINI|WEBUILD|IMPREGILO", "Webuild", "IT"), (r"GHELLA", "Ghella", "IT"), (r"MOTA[- ]ENGIL", "Mota-Engil", "PT")]
-def contract_members(name, eu_ms, plain):
-    """Split a consortium name into its partners; return ([(group, member state), ...], number of partners).
-    Partners found in PARENTS get their group and nationality; a single firm not in PARENTS keeps its name and the dataset's nationality."""
-    clean = re.sub(r"\b(GROUPEMENT|GPT|CONSORTIUM|JOINT VENTURE|JV)\b\s*:?", " ", plain(name))
-    parts = [p.strip() for p in re.split(r"\s*/\s*|\s+\+\s+|\s+-\s+|;|\s+ET\s+", clean) if p.strip()]
-    found = []
-    for p in parts:
-        hit = next(((g, m) for rx, g, m in PARENTS if re.search(rx, p)), None)
-        if hit and hit not in found:
-            found.append(hit)
-    if found:
-        return found, max(len(parts), len(found))
-    return [(re.sub(r"\s+", " ", name.strip())[:90], eu_ms)], 1
+    ROOT = pathlib.Path(__file__).parent
+    RAW, REF, OUT = ROOT / "raw", ROOT / "ref", ROOT / "data"
+    OUT.mkdir(exist_ok=True)
+    TODAY = datetime.date.today().isoformat()
 
-contracts = []
-cpath = DATA / "afd_contracts.json"
-if cpath.exists():
-    for r in json.load(open(cpath, encoding="utf-8")):
-        cc = fz_code(r.get("pays_beneficiaire"))
+    # ---------------------------------------------------------------- reference data
+    COUNTRIES = {  # Franc Zone countries covered: WAEMU (West) and CEMAC (Central); approximate geographic centroids
+        "BJ": ("BEN", "Benin", 9.31, 2.32), "BF": ("BFA", "Burkina Faso", 12.24, -1.56),
+        "CI": ("CIV", "Côte d'Ivoire", 7.54, -5.55), "GW": ("GNB", "Guinea-Bissau", 11.80, -15.18),
+        "ML": ("MLI", "Mali", 17.57, -4.00), "NE": ("NER", "Niger", 17.61, 8.08),
+        "SN": ("SEN", "Senegal", 14.50, -14.45), "TG": ("TGO", "Togo", 8.62, 0.82),
+        "CM": ("CMR", "Cameroon", 6.00, 12.35), "CF": ("CAF", "Central African Republic", 6.61, 20.94),
+        "TD": ("TCD", "Chad", 15.45, 18.73), "CG": ("COG", "Republic of the Congo", -0.66, 15.20),
+        "GQ": ("GNQ", "Equatorial Guinea", 1.60, 10.40), "GA": ("GAB", "Gabon", -0.80, 11.61),
+    }
+    # Union-wide operations (through BOAD, BCEAO, BDEAC, BEAC or the union commissions) stay inside the Franc Zone
+    COUNTRIES["XW"] = ("XWA", "WAEMU-wide (regional institutions)", 14.2, -3.6)
+    COUNTRIES["XC"] = ("XCA", "CEMAC-wide (regional institutions)", 2.4, 15.6)
+    UNION = {cc: ("WAEMU" if cc in ("BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "XW") else "CEMAC") for cc in COUNTRIES}
+    REAL_COUNTRIES = [c for c in COUNTRIES if c not in ("XW", "XC")]
+    _WAEMU_WIDE = re.compile(r"\bBOAD\b|Banque Ouest[- ]Africaine de D[eé]veloppement|West African Development Bank|\bBCEAO\b|Banque Centrale des [EÉ]tats de l.Afrique de l.Ouest|"
+                             r"Central Bank of West African States|\bUEMOA\b|\bWAEMU\b|Union [EÉ]conomique et Mon[eé]taire Ouest|West African Economic and Monetary Union|\bBRVM\b", re.I)
+    _CEMAC_WIDE = re.compile(r"\bBDEAC\b|Banque de D[eé]veloppement des [EÉ]tats de l.Afrique Centrale|Development Bank of Central African States|\bBEAC\b|"
+                             r"Banque des [EÉ]tats de l.Afrique Centrale|Bank of Central African States|\bCEMAC\b|Communaut[eé] [EÉ]conomique et Mon[eé]taire de l.Afrique Centrale|\bCOBAC\b", re.I)
+    def union_wide(text):
+        """'XW' or 'XC' when an operation runs through the WAEMU's or CEMAC's own institutions, else None."""
+        w, c = bool(_WAEMU_WIDE.search(text or "")), bool(_CEMAC_WIDE.search(text or ""))
+        return "XW" if w and not c else "XC" if c and not w else None
+    PEG_YEAR = 1999
+    regional = []  # wider regional operations (West/Central/Sub-Saharan/Africa-wide): kept apart, never in Franc Zone totals
+    def add_regional(inst, src, rec_id, url, title, region, *, year="", amount_eur=None, sector_broad="", instrument="Unknown", note=""):
+        if year and str(year)[:4].isdigit() and int(str(year)[:4]) < PEG_YEAR:
+            return
+        regional.append({"investment_id": f"{inst}:{rec_id}", "institution_id": inst, "source_id": src, "region": region, "title": (title or "")[:250],
+                         "year": str(year)[:4], "amount_eur": round(amount_eur) if amount_eur else None, "sector_broad": sector_broad or OTHER_SECTOR,
+                         "instrument": instrument, "source_url": url, "note": note})
+    _NAMES = [
+        ("BJ", r"b[eé]nin"), ("BF", r"burkina(?: faso)?"),
+        ("CI", r"c[oô]te d[’'`]?\s?ivoire|ivory coast|costa de marfil|costa d.avorio|elfenbenskysten"),
+        ("GW", r"guin(?:ea|[eé]e?)[- ]bissau"), ("ML", r"mali"), ("NE", r"niger"), ("SN", r"s[eé]n[eé]gal"), ("TG", r"togo"),
+        ("CM", r"cameroon|cameroun|camer[uú]n|kamerun"),
+        ("CF", r"central african rep(?:ublic|\.)?|centrafri(?:que|caine)|rep[uú]blica centroafricana"),
+        ("TD", r"chad|tchad|ciad"),
+        ("GQ", r"equatorial guinea|guin[eé]e [eé]quatoriale|guinea ecuatorial|guinea equatoriale"),
+        ("GA", r"gab[oó]n"),
+        ("CG", r"congo"),
+    ]
+    CC_PATTERN = re.compile(r"\b(" + "|".join(f"(?P<{cc}>{rx})" for cc, rx in _NAMES) + r")\b", re.I)
+    _NOT_ROC_BEFORE = re.compile(r"(democratic|dem\.|d\.r\.|\bdr\b|\brd\b|\brdc\b|d[eé]mocratique|bassin du|basin|river|fleuve)"
+                                 r"[\s,]*(republic|rep\.?)?[\s,]*(of)?[\s,]*(the)?[\s,]*(du)?[\s,]*$", re.I)
+    _NOT_ROC_AFTER = re.compile(r"^[\s,(-]*(kinshasa|dem\b|dem\.|democratic|basin|river|drc)", re.I)
+
+    def countries_in(text):
+        """Return Franc Zone ISO2 codes mentioned in free text.
+        Ignores Nigeria, Somalia, Guinea (Conakry); 'Congo' counts only for the Republic of the Congo (never the DRC,
+        the Congo Basin or the Congo River); 'Chad' is not counted when it means Lake Chad."""
+        text = text or ""
+        found = []
+        for m in CC_PATTERN.finditer(text):
+            cc = next(k for k, v in m.groupdict().items() if v)
+            before = text[max(0, m.start() - 45):m.start()]
+            after = text[m.end():m.end() + 25]
+            if cc == "CG" and (_NOT_ROC_BEFORE.search(before) or _NOT_ROC_AFTER.search(after)):
+                continue
+            if cc == "TD" and re.search(r"(lake|lac)\s*$", before, re.I):
+                continue
+            if cc not in found:
+                found.append(cc)
+        return found
+
+    # ECB monthly reference rates: units of currency per 1 EUR
+    FX = {}
+    for f in REF.glob("ecb_*.csv"):
+        cur = f.stem.split("_")[1]
+        for r in csv.DictReader(open(f)):
+            FX[(cur, r["TIME_PERIOD"])] = float(r["OBS_VALUE"])
+    FX_FIXED = {"EUR": 1.0, "XOF": 655.957, "XAF": 655.957}  # both CFA francs are pegged to the euro at the same rate
+
+    def to_eur(amount, cur, ym):
+        """Convert using the ECB monthly average for ym (YYYY-MM); fall back to nearest earlier month."""
+        if amount is None:
+            return None, None
+        cur = (cur or "EUR").upper()
+        if cur in FX_FIXED:
+            return amount / FX_FIXED[cur], FX_FIXED[cur]
+        months = sorted(k[1] for k in FX if k[0] == cur)
+        if not months:
+            return None, None
+        ym = ym or months[-1]
+        cand = [m for m in months if m <= ym] or months[:1]
+        rate = FX[(cur, cand[-1])]
+        return amount / rate, rate
+
+    SECTORS = {d["code"]: d["name"] for d in json.load(open(REF / "Sector.json"))["data"]}
+    SECTOR_LIST = ["Energy and climate", "Transport and corridors", "Digital and telecoms", "Health", "Education and skills",
+                   "Agriculture and food systems", "Water and sanitation", "Financial sector and SMEs", "Industry and trade",
+                   "Governance and budget support", "Other (social, humanitarian, multi-sector)"]
+    OTHER_SECTOR = SECTOR_LIST[-1]
+    def broad_sector(text="", dac=None):
+        """Map a DAC code or free-text label to one of 10 sectors aligned with the EU's Global Gateway priorities."""
+        if dac:
+            c = str(dac)
+            table = {"23": "Energy and climate", "41": "Energy and climate", "21": "Transport and corridors", "22": "Digital and telecoms",
+                     "12": "Health", "13": "Health", "11": "Education and skills", "31": "Agriculture and food systems",
+                     "52": "Agriculture and food systems", "14": "Water and sanitation", "24": "Financial sector and SMEs",
+                     "25": "Financial sector and SMEs", "32": "Industry and trade", "33": "Industry and trade",
+                     "15": "Governance and budget support", "51": "Governance and budget support", "60": "Governance and budget support"}
+            if c[:2] in table:
+                return table[c[:2]]
+            if len(c) >= 3 and c[:1].isdigit():
+                return OTHER_SECTOR
+        t = (text or "").lower()
+        rules = [("Energy and climate", r"energ|solar|power|climate|hydro|electric|renewable|forest|environment"),
+                 ("Water and sanitation", r"water|sanitation|sewer|wastewater"),
+                 ("Transport and corridors", r"transport|road|rail|\bports?\b|corridor|logist|airport|mobility|brt|\bbus"),
+                 ("Digital and telecoms", r"telecom|digital|\bict\b|internet|cable|tech|start-up|startup"),
+                 ("Health", r"health|hospital|pharma|medic|vaccine"),
+                 ("Education and skills", r"educat|school|training|vocational|skills|universit"),
+                 ("Agriculture and food systems", r"agri|food|farm|cocoa|cacao|cashew|fish|livestock|dairy|agro"),
+                 ("Financial sector and SMEs", r"financ|bank|microfin|fund|insur|leasing|payment|credit line|\bsme|\bpme|entrepreneur"),
+                 ("Industry and trade", r"industr|manufact|cement|trade|tourism|real estate|mining|construction|services|export|equipment"),
+                 ("Governance and budget support", r"governance|budget|public finance|decentrali|justice|security|stability|rights|migration")]
+        for name, rx in rules:
+            if re.search(rx, t):
+                return name
+        return OTHER_SECTOR
+
+    def instrument_from(text):
+        """Main financing instrument of a deal. When several tools are listed (e.g. 'Loan, Technical assistance'),
+        the capital instrument wins: loan, then equity, then guarantee; grant only when nothing else is listed."""
+        t = (text or "").lower()
+        for name, rx in [("Loan", r"loan|debt|cr[ée]dit|pr[êe]t|mezzanine|bond|facility"), ("Equity", r"equity|share|fund invest|participation"),
+                         ("Guarantee", r"guarant|insur|cover"), ("Grant", r"grant|subvention|subsid|\bdon\b|technical assistance")]:
+            if re.search(rx, t):
+                return name
+        return "Unknown"
+
+    IATI_FIN = lambda code: ("Grant" if code[:1] == "1" and code != "1100" else
+                             "Loan" if code[:1] == "4" else "Equity" if code[:1] == "5" else
+                             "Guarantee" if code == "1100" else "Debt relief" if code[:1] == "6" else "Unknown")
+    IATI_STATUS = {"1": "Pipeline", "2": "Active", "3": "Completing", "4": "Closed", "5": "Cancelled", "6": "Suspended"}
+
+    # ---------------------------------------------------------------- institutions in scope
+    INST = [  # id, name, member state, type, parent, hq city, lat, lon, website, coverage
+        ("afd", "Agence Française de Développement (AFD)", "FR", "Bilateral development bank", "AFD Group", "Paris", 48.835, 2.383, "https://www.afd.fr", "automated"),
+        ("proparco", "Proparco", "FR", "DFI", "AFD Group", "Paris", 48.871, 2.305, "https://www.proparco.fr", "automated"),
+        ("kfw-db", "KfW Development Bank", "DE", "NPB", "KfW Group", "Frankfurt", 50.110, 8.682, "https://www.kfw-entwicklungsbank.de", "automated"),
+        ("deg", "DEG – Deutsche Investitions- und Entwicklungsgesellschaft", "DE", "DFI", "KfW Group", "Cologne", 50.938, 6.960, "https://www.deginvest.de", "automated"),
+        ("fmo", "FMO – Dutch Entrepreneurial Development Bank", "NL", "DFI", "", "The Hague", 52.080, 4.310, "https://www.fmo.nl", "automated"),
+        ("invest-intl", "Invest International", "NL", "DFI", "Dutch State / FMO", "Amsterdam", 52.370, 4.895, "https://investinternational.nl", "automated"),
+        ("dggf", "Dutch Good Growth Fund – Local SME (DGGF)", "NL", "DFI", "Dutch Ministry of Foreign Affairs", "The Hague", 52.070, 4.300, "https://english.dggf.nl", "automated"),
+        ("bio", "BIO – Belgian Investment Company for Developing Countries", "BE", "DFI", "", "Brussels", 50.850, 4.352, "https://www.bio-invest.be", "automated"),
+        ("finnfund", "Finnfund", "FI", "DFI", "", "Helsinki", 60.170, 24.938, "https://www.finnfund.fi", "automated"),
+        ("ifu", "Impact Fund Denmark (IFU, formerly Investment Fund for Developing Countries)", "DK", "DFI", "", "Copenhagen", 55.676, 12.568, "https://impactfund.dk", "automated"),
+        ("swedfund", "Swedfund", "SE", "DFI", "", "Stockholm", 59.329, 18.069, "https://www.swedfund.se", "not yet covered"),
+        ("oeeb", "OeEB – Development Bank of Austria", "AT", "DFI", "OeKB Group", "Vienna", 48.208, 16.374, "https://www.oe-eb.at", "not yet covered"),
+        ("cofides", "COFIDES", "ES", "DFI", "", "Madrid", 40.417, -3.704, "https://www.cofides.es", "not yet covered"),
+        ("simest", "SIMEST", "IT", "DFI", "CDP Group", "Rome", 41.903, 12.496, "https://www.simest.it", "not yet covered"),
+        ("sofid", "SOFID", "PT", "DFI", "", "Lisbon", 38.722, -9.139, "https://www.sofid.pt", "curated"),
+        ("cosec", "COSEC – Companhia de Seguro de Créditos (Portuguese state-backed export credit insurance)", "PT", "ECA", "", "Lisbon", 38.735, -9.150, "https://www.cosec.pt", "not yet checked"),
+        ("dsif", "DSIF – Danida Sustainable Infrastructure Finance (run by Impact Fund Denmark)", "DK", "DFI", "", "Copenhagen", 55.680, 12.575, "https://um.dk", "not yet checked"),
+        ("cdp", "Cassa Depositi e Prestiti (CDP)", "IT", "NPB", "CDP Group", "Rome", 41.900, 12.480, "https://www.cdp.it", "manual"),
+        ("bpifrance", "Bpifrance", "FR", "NPB", "", "Paris", 48.880, 2.330, "https://www.bpifrance.fr", "manual"),
+        ("ico", "Instituto de Crédito Oficial (ICO)", "ES", "NPB", "", "Madrid", 40.410, -3.690, "https://www.ico.es", "manual"),
+        ("bgk", "Bank Gospodarstwa Krajowego (BGK)", "PL", "NPB", "", "Warsaw", 52.230, 21.012, "https://www.bgk.pl", "curated"),
+        ("atradius-dsb", "Atradius Dutch State Business", "NL", "ECA", "Atradius", "Amsterdam", 52.340, 4.870, "https://atradiusdutchstatebusiness.nl", "automated"),
+        ("allianz-trade-de", "Allianz Trade (Euler Hermes) for the German Federal Government", "DE", "ECA", "", "Hamburg", 53.551, 9.994, "https://www.exportkreditgarantien.de", "manual"),
+        ("bpifrance-ae", "Bpifrance Assurance Export", "FR", "ECA", "Bpifrance", "Paris", 48.890, 2.300, "https://www.bpifrance.fr", "manual"),
+        ("sace", "SACE", "IT", "ECA", "", "Rome", 41.910, 12.500, "https://www.sace.it", "manual"),
+        ("credendo", "Credendo", "BE", "ECA", "", "Brussels", 50.840, 4.370, "https://credendo.com", "manual"),
+        ("cesce", "CESCE", "ES", "ECA", "", "Madrid", 40.440, -3.690, "https://www.cesce.es", "manual"),
+        ("ekn", "EKN – Swedish Export Credit Agency", "SE", "ECA", "", "Stockholm", 59.340, 18.050, "https://www.ekn.se", "manual"),
+        ("eifo", "EIFO – Export and Investment Fund of Denmark", "DK", "ECA", "", "Copenhagen", 55.690, 12.590, "https://www.eifo.dk", "manual"),
+        ("finnvera", "Finnvera", "FI", "ECA", "", "Helsinki", 60.180, 24.950, "https://www.finnvera.fi", "manual"),
+        ("oekb", "OeKB – Oesterreichische Kontrollbank", "AT", "ECA", "OeKB Group", "Vienna", 48.215, 16.365, "https://www.oekb.at", "manual"),
+        ("kuke", "KUKE – Export Credit Insurance Corporation", "PL", "ECA", "", "Warsaw", 52.240, 21.000, "https://www.kuke.com.pl", "curated"),
+        ("eu-intpa", "European Commission – DG International Partnerships (NDICI-Global Europe, EDF)", "EU", "EU institution", "European Union", "Brussels", 50.843, 4.382, "https://international-partnerships.ec.europa.eu", "automated"),
+        ("eib", "European Investment Bank (EIB)", "EU", "EU institution", "EIB Group", "Luxembourg", 49.627, 6.155, "https://www.eib.org", "automated"),
+        ("eu-eutf", "EU Emergency Trust Fund for Africa (EUTF)", "EU", "EU institution", "European Commission trust fund", "Brussels", 50.846, 4.375, "https://trust-fund-for-africa.europa.eu", "automated"),
+        ("edfi-mc", "ElectriFI and AgriFI (EU-funded, managed by EDFI Management Company)", "EU", "EU institution", "EDFI Management Company", "Brussels", 50.838, 4.360, "https://edfimc.eu", "automated"),
+        ("eu-echo", "European Commission – humanitarian aid (DG ECHO)", "EU", "Humanitarian aid", "European Union", "Brussels", 50.842, 4.388, "https://civil-protection-humanitarian-aid.ec.europa.eu", "automated"),
+        ("eu-fpi", "European Commission – Foreign Policy Instruments (FPI)", "EU", "Foreign policy instrument", "European Union", "Brussels", 50.840, 4.378, "https://fpi.ec.europa.eu", "automated"),
+        ("wbtf", "World Bank-managed trust funds financed by the EU or EU member states", "WBTF", "World Bank trust fund", "World Bank Group", "Washington", 38.897, -77.040, "https://www.worldbank.org", "automated"),
+        ("eu-blending", "EU blending grants (Africa Investment Platform / Africa Investment Facility)", "EU", "EU institution", "European Commission", "Brussels", 50.844, 4.384, "https://international-partnerships.ec.europa.eu", "curated"),
+        ("eu-aitf", "EU-Africa Infrastructure Trust Fund (EU-AITF)", "EU", "EU institution", "Managed by the EIB; funded by the Commission and contributing member states", "Luxembourg", 49.640, 6.180, "https://www.eu-africa-infrastructure-tf.net", "curated"),
+        ("ebrd", "European Bank for Reconstruction and Development (EBRD)", "INT", "Multilateral", "", "London", 51.507, -0.128, "https://www.ebrd.com", "automated"),
+    ]
+    # Coverage status after the round-2 research (automated feed, curated from public sources, programme level only, or checked with nothing found)
+    COVERAGE = {"swedfund": "curated", "cofides": "automated", "oeeb": "automated", "sace": "curated", "credendo": "curated",
+                "eifo": "curated", "bpifrance-ae": "curated", "cdp": "curated", "cesce": "programme level", "sofid": "programme level",
+                "simest": "programme level", "bpifrance": "programme level"}
+    INST = [i[:9] + (COVERAGE.get(i[0], i[9]),) for i in INST]
+    CHECKED = "checked: no Franc Zone deals found"
+    INST += [  # member states added in round 4: institutions researched, no published Franc Zone deals found so far
+        ("bpf", "Banco Português de Fomento (BPF)", "PT", "NPB", "", "Lisbon", 38.725, -9.150, "https://www.bpfomento.pt", CHECKED),
+        ("egap", "EGAP – Export Guarantee and Insurance Corporation", "CZ", "ECA", "", "Prague", 50.083, 14.420, "https://www.egap.cz", CHECKED),
+        ("ceb", "Czech Export Bank (ČEB)", "CZ", "ECA", "", "Prague", 50.075, 14.440, "https://www.ceb.cz", CHECKED),
+        ("eximbanka-sr", "Eximbanka SR – Export-Import Bank of the Slovak Republic", "SK", "ECA", "", "Bratislava", 48.148, 17.107, "https://www.eximbanka.sk", CHECKED),
+        ("hbor", "HBOR – Croatian Bank for Reconstruction and Development", "HR", "NPB", "", "Zagreb", 45.815, 15.982, "https://www.hbor.hr", CHECKED),
+        ("ecg", "Export Credit Greece (ECG)", "GR", "ECA", "", "Athens", 37.984, 23.728, "https://www.ecg.gr", CHECKED),
+        ("sid", "SID Banka – Slovenian Export and Development Bank", "SI", "NPB", "", "Ljubljana", 46.056, 14.506, "https://www.sid.si", CHECKED),
+        ("exim-hu", "EXIM Hungary (Eximbank and MEHIB)", "HU", "ECA", "", "Budapest", 47.498, 19.040, "https://exim.hu", CHECKED),
+        ("exim-ro", "Exim Banca Românească (state export credit agent)", "RO", "ECA", "", "Bucharest", 44.427, 26.103, "https://www.eximbank.ro", CHECKED),
+        ("baez", "BAEZ – Bulgarian Export Insurance Agency", "BG", "ECA", "", "Sofia", 42.698, 23.322, "https://www.baez.bg", CHECKED),
+        ("bdb", "Bulgarian Development Bank (BDB)", "BG", "NPB", "", "Sofia", 42.690, 23.330, "https://www.bbr.bg", CHECKED),
+        ("eis-ee", "EIS – Enterprise Estonia and KredEx (state export guarantees)", "EE", "ECA", "", "Tallinn", 59.437, 24.754, "https://eis.ee", CHECKED),
+        ("altum", "ALTUM – Development Finance Institution of Latvia", "LV", "NPB", "", "Riga", 56.949, 24.105, "https://www.altum.lv", CHECKED),
+        ("invega", "INVEGA – Lithuanian Development Promotion Agency", "LT", "NPB", "", "Vilnius", 54.687, 25.279, "https://invega.lt", CHECKED),
+    ]
+    INST += [  # non-EU comparison layer: shown only in the overlap analysis, never added to European totals
+        ("worldbank", "World Bank (IBRD/IDA)", "NONEU", "Non-EU", "World Bank Group", "Washington", 38.899, -77.042, "https://projects.worldbank.org", "automated"),
+        ("ifc", "International Finance Corporation (IFC)", "NONEU", "Non-EU", "World Bank Group", "Washington", 38.902, -77.044, "https://disclosures.ifc.org", "automated"),
+        ("afdb", "African Development Bank Group (incl. African Development Fund)", "NONEU", "Non-EU", "AfDB Group", "Abidjan", 5.320, -4.020, "https://www.afdb.org", "automated"),
+        ("aiib", "Asian Infrastructure Investment Bank (AIIB)", "NONEU", "Non-EU", "", "Beijing", 39.990, 116.390, "https://www.aiib.org", "automated"),
+    ]
+    INST_FIELDS = ["institution_id", "name", "member_state", "type", "parent_group", "hq_city", "hq_lat", "hq_lon", "website", "coverage"]
+
+    # ---------------------------------------------------------------- collectors
+    investments, allocations = [], []
+
+    IMPL_AGENCIES = [  # (pattern, short name, member state) - agencies that implement EU funds under indirect management
+        (r"agence fran[cç]aise de d[ée]veloppement|\bAFD\b|french development agency", "AFD", "FR"), (r"expertise france", "Expertise France", "FR"),
+        (r"civipol", "Civipol", "FR"), (r"proparco", "Proparco", "FR"), (r"deutsche gesellschaft|\bGIZ\b", "GIZ", "DE"),
+        (r"\bkfw\b|kreditanstalt", "KfW", "DE"), (r"enabel|belgian development agency|agence belge de d[ée]veloppement", "Enabel", "BE"),
+        (r"lux[- ]?dev|luxembourg development|lux-development", "LuxDev", "LU"), (r"\bAECID\b|agencia espa[ñn]ola de cooperaci", "AECID", "ES"),
+        (r"\bFIIAPP\b", "FIIAPP", "ES"), (r"\bCOFIDES\b", "COFIDES", "ES"), (r"\bAICS\b|agenzia italiana", "AICS", "IT"),
+        (r"cassa depositi|\bCDP\b", "CDP", "IT"), (r"cam[õo]es", "Camões", "PT"), (r"austrian development agency", "ADA", "AT"),
+        (r"\bFMO\b|nederlandse financierings", "FMO", "NL"), (r"belgian investment|\bBIO\b", "BIO", "BE"), (r"\bDEG\b", "DEG", "DE"),
+        (r"european investment bank|\bEIB\b|\bBEI\b|banque europ[ée]enne d.investissement", "EIB", "EU")]
+    EU_FUND_INST = {"eu-intpa", "eu-eutf", "eu-blending", "eu-aitf", "eu-echo", "eu-fpi"}
+    def impl_agency(text):
+        for rx, short, ms in IMPL_AGENCIES:
+            if re.search(rx, text or "", re.I):
+                return short, ms
+        return "", ""
+
+    def add(inst, src, rec_id, url, title, *, desc="", client="", client_domicile="", instrument="Unknown",
+            sector_broad="Other", sector_detail="", status="", date="", amount=None, currency="EUR",
+            amount_eur=None, es="", shares=None, method="", note="", points=None, basis=None, instrument_detail=""):
+        """shares: dict cc -> pct (or None for unknown); method as in the data model."""
+        if not shares:
+            return
+        inv_id = f"{inst}:{rec_id}"
+        if date and date[:4].isdigit() and int(date[:4]) > datetime.date.today().year + 3:
+            date = ""  # placeholder dates in some IATI files
+        if date and date[:4].isdigit() and int(date[:4]) < PEG_YEAR:
+            return  # the tracker covers operations since the XOF/XAF-euro peg (1 January 1999)
+        ym = (date or "")[:7] if re.match(r"\d{4}-\d{2}", date or "") else (f"{date[:4]}-06" if date else None)
+        fx_rate = None
+        if amount_eur is None and amount is not None:
+            amount_eur, fx_rate = to_eur(amount, currency, ym)
+        investments.append({
+            "investment_id": inv_id, "institution_id": inst, "source_id": src, "source_record_id": rec_id,
+            "source_url": url, "title": (title or "").strip()[:250], "description": re.sub(r"\s+", " ", desc or "").strip()[:600],
+            "client": client, "client_domicile": client_domicile, "instrument": instrument,
+            "sector_broad": sector_broad, "sector_detail": sector_detail, "status": status, "date": date, "instrument_detail": instrument_detail, "tags": "",
+            "impl_agency": impl_agency(re.sub(r"^Lead financier:\s*", "", client))[0] if inst in EU_FUND_INST else "",
+            "impl_ms": impl_agency(re.sub(r"^Lead financier:\s*", "", client))[1] if inst in EU_FUND_INST else "",
+            "year": (date or "")[:4], "amount_original": amount, "currency_original": currency,
+            "fx_rate_per_eur": fx_rate, "amount_eur": round(amount_eur) if amount_eur is not None else None,
+            "amount_basis": basis or ("commitment" if amount_eur is not None else "not disclosed"),
+            "es_category": es, "countries": "|".join(shares), "multi_country": len(shares) > 1,
+            "note": note, "retrieved_at": TODAY})
+        n = len(shares)
+        for cc, pct in shares.items():
+            if method == "iati_percentage":
+                share = pct if pct is not None else 100.0 / n
+            elif method in ("single_country",):
+                share = 100.0
+            elif method == "equal_split_estimate":
+                share = pct if pct is not None else 100.0 / n
+            else:
+                share = None  # regional_unallocated
+            att = round(amount_eur * share / 100) if (amount_eur is not None and share is not None) else None
+            _, name, lat, lon = COUNTRIES[cc]
+            pt = (points or {}).get(cc)
+            allocations.append({"investment_id": inv_id, "institution_id": inst, "country": cc,
+                                "share_pct": round(share, 2) if share is not None else None,
+                                "amount_attributed_eur": att, "attribution_method": method,
+                                "lat": pt[0] if pt else lat, "lon": pt[1] if pt else lon,
+                                "geo_precision": "site" if pt else "country_centroid"})
+
+    # ---- IATI (AFD, KfW via BMZ, FMO, EIB, EBRD, Atradius DSB, Invest International, DGGF)
+    IATI_INST = {"FR-3": "afd", "NL-KVK-27078545": "fmo", "XM-DAC-918-3": "eib", "XI-IATI-EBRD": "ebrd",
+                 "NL-KVK-33226495": "atradius-dsb", "NL-KVK-83517626": "invest-intl",
+                 "NL-KVK-61172863": "dggf", "DE-1": "kfw-db", "XI-IATI-EC_INTPA": "eu-intpa",
+                 "XM-DAC-46002": "afdb", "XM-DAC-903": "ifc",
+                 "XI-IATI-EC_ECHO": "eu-echo", "XI-IATI-EC_FPI": "eu-fpi", "XI-IATI-WBTF": "wbtf"}
+    amounts = {}
+    for r in json.load(open(RAW / "iati_amounts.json")):
+        amounts[r["aid"]] = r
+    # EU money implemented by a member-state agency: classify a record (or one component) as delegated EU funds
+    _WHOLE = re.compile(r"d[ée]l[ée]gation (europ[ée]enne|de l.UE|de l.Union europ\w*|UE)|sur d[ée]l[ée]gation (de l.)?(UE|Union)|"
+                        r"programme de l.Union europ[ée]enne|initiative financ[ée]e par l.Union europ[ée]enne|nom du projet (à|a) l.UE|"
+                        r"le financement de l.Union europ[ée]enne \(UE\)|financ[ée]e? (int[ée]gralement )?par l.(UE|Union europ[ée]enne)|"
+                        r"fonds (de l.UE|europ[ée]ens) d[ée]l[ée]gu|EU[- ]funded|funded by the (EU|European Union)|on behalf of the (EU|European Union)", re.I)
+    _COFI = re.compile(r"cofinanc\w* avec l.(UE|Union)|en compl[ée]ment du projet .{0,40}financ[ée] par l.UE|cofinancement", re.I)
+    _PART = re.compile(r"(\d+(?:[,.]\d+)?)\s*M\s?(?:€|EUR|euros?)\s*(?:\))?\s*(?:de l.UE\s*)?(?:d[ée]l[ée]gu[ée]s?|d[ée]l[ée]gation)|"
+                       r"(?:UE|Union europ[ée]enne)\s*\((\d+(?:[,.]\d+)?)\s*M\s?(?:€|EUR)\s*d[ée]l[ée]gu|top[ -]?up\s*(\d+(?:[,.]\d+)?)\s*M?EUR\s*UE", re.I)
+    def eu_delegated(title, desc, amount_eur):
+        """True when this record's own amount is EU money that the agency implements on the EU's behalf."""
+        text = f"{title} || {desc}"
+        if re.match(r"\s*d[ée]l[ée]gation (europ[ée]enne|UE|de l.UE)", title, re.I):
+            return True
+        parts = [float((a or b or c).replace(",", ".")) * 1e6 for a, b, c in _PART.findall(text)]
+        if parts and amount_eur:
+            return any(abs(amount_eur - p) <= 0.06 * p for p in parts)   # only the component that equals the delegated sum
+        if _WHOLE.search(text) and not _COFI.search(text):
+            return True
+        return False
+
+    eu_delegated_text = eu_delegated
+    EU_DONOR = re.compile(r"EU-Commission|European Commission|European Union|Commission of the European|Netherlands|Dutch|Germany|German|BMZ|Bundesministerium|"
+                          r"KfW|Italy|Itali|France|French|Agence Fran|Denmark|Danish|DANIDA|Belgi|Spain|Spanish|AECID|Finland|Finnish|Sweden|Swedish|SIDA|"
+                          r"Austria|Austrian|Ireland|Irish|Luxembourg|Portugal|Portuguese|Czech|Slovak|Poland|Polish|Hungar|Romania|Bulgaria|Greece|Hellenic|"
+                          r"Sloven|Croatia|Estonia|Latvia|Lithuania|Cyprus|Malta", re.I)
+    NON_EU_DONOR = re.compile(r"Japan|United Kingdom|\bUK\b|DFID|FCDO|Canada|Norway|Norweg|NORAD|Australia|Swiss|Switzerland|SDC|SECO|United States|USAID|"
+                              r"Gates|Korea|China|Russia|Saudi|Kuwait|Qatar|Emirates|New Zealand|Iceland", re.I)
+    # Pooled funds: the World Bank often names only the donor that earmarked money into a fund whose other donors include
+    # non-European countries. Money channelled through such a fund is not European-only, whatever donor is named.
+    POOLED_FUND = re.compile(r"Global Partnership for Education|\bGPE\b|Green Climate Fund|\bCREWS\b|Climate Risk and Early Warning|"
+                             r"Multi[- ]?Donor|\bMDTF\b|Multi[- ]?Partner|Global Financing Facility|\bGFF\b|Global Facility|"
+                             r"Umbrella|Global Environment Facility|\bGEF\b|Global Fund", re.I)
+
+    # Parent activities whose sub-activities are also published (AFD projects, Commission decisions) are skipped:
+    # the money is counted once, at the sub-activity (contract) level.
+    _ids, _kids = set(), {}
+    # Co-financing is recorded only when a publisher's own record names, as FUNDING organisations (IATI role 1) or as
+    # providers of incoming funds, both its own side and another European public financial institution.
+    # Implementing organisations (role 4) do not count: that is delegated money, not a second funder.
+    COFUND_SELF = {"afd": r"^FR\b|\bFrance\b|^FR-3\b|Agence Fran[cç]aise de D|\bAFD\b",
+                   "kfw-db": r"^DE-1\b|\bBMZ\b|Bundesministerium f|^XM-DAC-5-2\b|\bKfW\b",
+                   "fmo": r"NL-KVK-27078545|\bFMO\b", "invest-intl": r"NL-KVK-83517626|Invest International", "dggf": r"NL-KVK-61172863|DGGF",
+                   "atradius-dsb": r"NL-KVK-33226495|Atradius", "ebrd": r"XI-IATI-EBRD|XM-DAC-990|\bEBRD\b|European Bank for Reconstruction",
+                   "eu-intpa": r"XI-IATI-EC|XM-DAC-918-1|XM-DAC-42003|European Union|European Commission|Union europ|Commission europ"}
+    COFUND_ORGS = [(r"XM-DAC-42003|XM-DAC-918-1|XI-IATI-EC|European Union|Union europ|Europ[äa]ische Union|European Commission|Commission europ|\bUE\b|\bEU\b|Fonds europ[ée]en de d[ée]veloppement|European Development Fund", "eu-intpa"),
+                   (r"XM-DAC-42004|XM-DAC-918-3|European Investment Bank|Banque europ[ée]enne d.investissement|Europ[äa]ische Investitionsbank|\bBEI\b|\bEIB\b", "eib"),
+                   (r"XM-DAC-990|European Bank for Reconstruction|Banque europ[ée]enne pour la reconstruction|\bEBRD\b|\bBERD\b", "ebrd"),
+                   (r"^XM-DAC-5-2\b|\bKfW\b|Kreditanstalt f|cr[ée]dit pour la reconstruction", "kfw-db"),
+                   (r"\bDEG\b|Deutsche Investitions", "deg"),
+                   (r"^FR-6\b|Proparco", "proparco"),
+                   (r"^FR-3\b|Agence Fran[cç]aise de D|\bAFD\b", "afd"),
+                   (r"NL-KVK-27078545|\bFMO\b|Nederlandse Financierings", "fmo"),
+                   (r"Belgian Investment Company|\bBIO\b", "bio"), (r"Finnfund", "finnfund"), (r"Swedfund", "swedfund"),
+                   (r"Impact Fund Denmark|Danish|Denmark|Danemark|XM-DAC-3-", "ifu"), (r"COFIDES", "cofides"),
+                   (r"Oesterreichische Entwicklungsbank|\bOeEB\b", "oeeb"), (r"Cassa Depositi|\bCDP\b", "cdp")]
+    _inst_ids = {row[0] for row in INST}
+    def iati_funders(a):
+        orgs = [((p.get("ref") or "").strip() + " " + " ".join((n.text or "") for n in p.findall("narrative"))).strip()
+                for p in a.findall("participating-org[@role='1']")]
+        for t in a.findall("transaction"):
+            tt = t.find("transaction-type")
+            pr = t.find("provider-org")
+            if tt is not None and tt.get("code") in ("1", "11") and pr is not None:   # incoming funds / incoming commitment
+                orgs.append(((pr.get("ref") or "").strip() + " " + " ".join((n.text or "") for n in pr.findall("narrative"))).strip())
+        return [o for o in orgs if o]
+    def iati_cofunders(inst, aid, own_orgs, parent_id):
+        if inst not in COFUND_SELF:
+            return []
+        rx_self = COFUND_SELF[inst]
+        sets = [(aid, own_orgs)] + ([(parent_id, _funders.get(parent_id, []))] if parent_id else [])
+        out = []
+        for rec, orgs in sets:
+            if not any(re.search(rx_self, o, re.I) for o in orgs):
+                continue                                         # the publisher's own money is not stated in this record
+            for o in orgs:
+                if re.search(rx_self, o, re.I):
+                    continue
+                iid = next((i for rx, i in COFUND_ORGS if re.search(rx, o, re.I)), None)
+                if iid and iid != inst and iid in _inst_ids and iid not in {c["id"] for c in out}:
+                    out.append({"id": iid, "as_named": o[:140], "src": f"https://d-portal.org/ctrack.html#view=act&aid={rec}",
+                                "evidence": f"Named as a funder in the IATI record {rec} published by {inst.upper()}"})
+        return out
+    _funders, _parent = {}, {}
+    for f in sorted(glob.glob(str(RAW / "iati" / "*.xml"))):
+        try:
+            for a in etree.parse(f).iter("iati-activity"):
+                aid = (a.findtext("iati-identifier") or "").strip()
+                _ids.add(aid)
+                _kids.setdefault(aid, set()).update(r.get("ref") for r in a.findall("related-activity") if r.get("type") == "2")
+                _funders.setdefault(aid, iati_funders(a))
+                for r in a.findall("related-activity"):
+                    if r.get("type") == "1" and r.get("ref"):
+                        _parent.setdefault(aid, r.get("ref"))
+        except etree.XMLSyntaxError:
+            pass
+    PARENTS_WITH_CHILDREN = {aid for aid, kids in _kids.items() if kids & _ids}
+    seen = set()
+    for f in sorted(glob.glob(str(RAW / "iati" / "*.xml"))):
+        ref = pathlib.Path(f).stem.rsplit("_", 1)[0]
+        try:
+            tree = etree.parse(f)
+        except etree.XMLSyntaxError:
+            continue
+        for a in tree.iter("iati-activity"):
+            aid = (a.findtext("iati-identifier") or "").strip()
+            if not aid or aid in seen or aid in PARENTS_WITH_CHILDREN:
+                continue
+            inst = IATI_INST[ref]
+            if inst == "eib" and (RAW / "eib" / "loans.json").exists():
+                continue  # EIB's own project list is more complete and already contains every IATI record
+            porgs = a.findall("participating-org")
+            if ref == "DE-1":  # keep only KfW-implemented financial cooperation
+                if not any(p.get("ref") == "XM-DAC-5-2" or "kfw" in (p.findtext("narrative") or "").lower() for p in porgs):
+                    continue
+            seen.add(aid)
+            shares = {}
+            for rc in a.findall("recipient-country"):
+                cc = rc.get("code", "").upper()
+                if cc in COUNTRIES:
+                    p = rc.get("percentage")
+                    shares[cc] = float(p) if p not in (None, "") else None
+            if not shares:
+                continue
+            n_all = len(a.findall("recipient-country")) + len(a.findall("recipient-region"))
+            method = "single_country" if n_all == 1 and len(shares) == 1 else "iati_percentage"
+            if method == "iati_percentage" and all(v is None for v in shares.values()):
+                method = "equal_split_estimate"
+            title = (a.findtext("title/narrative") or "").strip()
+            desc = " ".join(n.text or "" for n in a.findall("description/narrative"))[:600]
+            if desc.strip() == "Description not provided":
+                desc = ""
+            receivers = [p.findtext("narrative") for p in porgs if p.get("role") == "4" and p.findtext("narrative")]
+            dates = {d.get("type"): d.get("iso-date") for d in a.findall("activity-date")}
+            start = dates.get("2") or dates.get("1") or ""
+            sec = a.find("sector[@vocabulary='1']")
+            if sec is None:
+                sec = a.find("sector")
+            dac = sec.get("code") if sec is not None else None
+            fin = a.find("default-finance-type")
+            fin_code = fin.get("code") if fin is not None else (a.findtext("transaction/finance-type") or "")
+            if fin is None:
+                t_fin = a.find("transaction/finance-type")
+                fin_code = t_fin.get("code") if t_fin is not None else ""
+            status_el = a.find("activity-status")
+            am = amounts.get(aid, {})
+            total, basis = None, None
+            if float(am.get("commitment_eur") or 0):
+                total, basis = float(am["commitment_eur"]), "commitment"
+            elif float(am.get("spend_eur") or 0):
+                total, basis = float(am["spend_eur"]), "disbursement"
+            else:
+                cur0 = a.get("default-currency") or "EUR"
+                def _sum(elems):
+                    tot = 0.0
+                    for v in elems:
+                        try:
+                            val = float(v.text)
+                        except (TypeError, ValueError):
+                            continue
+                        eur, _ = to_eur(val, v.get("currency") or cur0, (v.get("value-date") or "")[:7] or None)
+                        tot += eur or 0
+                    return tot or None
+                buds = a.findall("budget")
+                revised = [b for b in buds if b.get("type") == "2"]
+                total = _sum([b.find("value") for b in (revised or buds) if b.find("value") is not None])
+                basis = "budget" if total else None
+                if not total:
+                    total = _sum([pd.find("value") for pd in a.findall("planned-disbursement") if pd.find("value") is not None])
+                    basis = "planned disbursement" if total else None
+            eu_delegated = inst in ("afd", "fmo", "invest-intl", "dggf") and eu_delegated_text(
+                a.findtext("title/narrative") or "", " ".join(n.text or "" for n in a.findall("description/narrative")), total)
+            facility_contribution = inst == "eu-intpa" and bool(re.search(r"\b(electri ?fi|agrifi)\b", (a.findtext("title/narrative") or ""), re.I)) \
+                and not re.search(r"[ée]lectrification", (a.findtext("title/narrative") or ""), re.I)
+            mixed_donor = False
+            if inst == "wbtf":  # World Bank trust funds: keep only those financed by the EU or EU member states
+                donors = [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("participating-org[@role='1']")] + \
+                         [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("transaction/provider-org")]
+                channels = [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("participating-org[@role='4']")] + \
+                           [(p.findtext("narrative") or p.get("ref") or "") for p in a.findall("transaction/provider-org")]
+                eu_d = [x for x in donors if EU_DONOR.search(x)]
+                non_eu = [x for x in donors if NON_EU_DONOR.search(x) and not EU_DONOR.search(x)]
+                pooled = [x for x in channels if POOLED_FUND.search(x)]
+                if not eu_d:
+                    continue
+                mixed_donor = bool(non_eu) or bool(pooled)   # a pooled fund is mixed even when only a European donor is named
+            # d-portal's commitment_eur is the whole-activity total (verified); country split happens in add()
+            pts = {}
+            for loc in a.findall("location"):
+                pos = loc.findtext("point/pos")
+                if pos:
+                    try:
+                        la, lo = map(float, pos.split())
+                    except ValueError:
+                        continue
+                    for cc in shares:
+                        _, _, cla, clo = COUNTRIES[cc]
+                        if abs(la - cla) < 8 and abs(lo - clo) < 9 and cc not in pts:
+                            pts[cc] = (la, lo)
+            _n_before = len(investments)
+            add(inst, "iati", aid, f"https://d-portal.org/ctrack.html#view=act&aid={aid}", title or aid,
+                desc=desc, client="; ".join(dict.fromkeys(receivers))[:200], instrument=IATI_FIN(fin_code) if fin_code else "Unknown",
+                sector_broad=broad_sector(dac=dac), sector_detail=SECTORS.get(dac, dac or ""),
+                status=IATI_STATUS.get(status_el.get("code") if status_el is not None else "", ""),
+                date=start, amount_eur=total, shares=shares,
+                method="eu_delegated" if eu_delegated else "facility_contribution" if facility_contribution else "mixed_donor" if mixed_donor else method,
+                points=pts, basis=basis,
+                note=("EU money implemented by this agency on the EU's behalf: counted under the European Commission to avoid double counting. "
+                      if eu_delegated else "Commission payment into an ElectriFI/AgriFI window: counted through that facility's own deals. "
+                      if facility_contribution else "World Bank trust fund with European and non-European donors, or channelled through a multi-donor or global fund (such as the Global Partnership for Education or the Green Climate Fund): the European share is not published, so not counted. "
+                      if mixed_donor else "") + {"commitment": "Amount: commitment in EUR (d-portal).",
+                      "disbursement": "Amount: disbursements in EUR (no commitment reported).",
+                      "budget": "Amount: budget figure from the publisher's IATI record (no commitment or disbursement reported).",
+                      "planned disbursement": "Amount: planned disbursements from the IATI record (no commitment reported).",
+                      None: "No amount reported in IATI."}[basis])
+            if len(investments) > _n_before and not eu_delegated and inst != "wbtf":
+                _cf = iati_cofunders(inst, aid, _funders.get(aid, []), _parent.get(aid))
+                if _cf:
+                    investments[-1]["cofunders"] = _cf
+                    investments[-1]["cofund_project"] = _parent.get(aid) if _parent.get(aid) and any(c["src"].endswith(_parent[aid]) for c in _cf) else aid
+
+    # ---- IATI regional activities (Commission, KfW via BMZ): Africa-wide, Sub-Saharan, West and Central African operations
+    REGION_NAMES = {"1030": "West Africa", "1028": "Central Africa", "289": "Sub-Saharan Africa", "298": "Africa"}
+    reg_dir = RAW / "iati_regional"
+    if reg_dir.exists():
+        reg_files = sorted(reg_dir.glob("*.xml"))
+        reg_acts = []
+        for f in reg_files:
+            try:
+                reg_acts += [(f.stem, a) for a in etree.parse(str(f)).getroot()]
+            except etree.XMLSyntaxError:
+                pass
+        reg_ids = {a.findtext("iati-identifier") for _, a in reg_acts}
+        reg_parents = {a.findtext("iati-identifier") for _, a in reg_acts
+                       if {r.get("ref") for r in a.findall("related-activity") if r.get("type") == "2"} & (reg_ids | _ids)}
+        for ref, a in reg_acts:
+            aid = (a.findtext("iati-identifier") or "").strip()
+            inst = IATI_INST.get(ref)
+            if not inst or aid in reg_parents or aid in seen:
+                continue
+            if any(rc.get("code", "").upper() in COUNTRIES for rc in a.findall("recipient-country")):
+                continue  # already counted through its Franc Zone country shares
+            porgs = a.findall("participating-org")
+            if ref == "DE-1" and not any(p.get("ref") == "XM-DAC-5-2" or "kfw" in (p.findtext("narrative") or "").lower() for p in porgs):
+                continue
+            regs = [(r.get("code"), r.get("percentage")) for r in a.findall("recipient-region") if r.get("code") in REGION_NAMES]
+            pct = sum(float(p) for _, p in regs if p not in (None, "")) or 100.0
+            pct = min(pct, 100.0)
+            cur0 = a.get("default-currency") or "EUR"
+            def _tx(codes):
+                tot = 0.0
+                for t in a.findall("transaction"):
+                    tt = t.find("transaction-type")
+                    if tt is None or tt.get("code") not in codes:
+                        continue
+                    v = t.find("value")
+                    try:
+                        val = float(v.text)
+                    except (TypeError, ValueError, AttributeError):
+                        continue
+                    d = (v.get("value-date") or (t.find("transaction-date").get("iso-date") if t.find("transaction-date") is not None else "") or "")[:7]
+                    eur, _ = to_eur(val, v.get("currency") or cur0, d or None)
+                    tot += eur or 0
+                return tot or None
+            total = _tx({"2", "C"})
+            basis = "commitment"
+            if not total:
+                total, basis = _tx({"3", "4", "D", "E"}), "disbursement"
+            if not total:
+                buds = a.findall("budget"); rev = [b for b in buds if b.get("type") == "2"]
+                tot = 0.0
+                for b in (rev or buds):
+                    v = b.find("value")
+                    try:
+                        eur, _ = to_eur(float(v.text), v.get("currency") or cur0, (v.get("value-date") or "")[:7] or None); tot += eur or 0
+                    except (TypeError, ValueError, AttributeError):
+                        pass
+                total, basis = (tot or None), "budget"
+            amount = total * pct / 100 if total else None
+            title = (a.findtext("title/narrative") or aid).strip()
+            text = title + " " + " ".join(n.text or "" for n in a.findall("description/narrative")) + " " + " ".join(p.findtext("narrative") or "" for p in porgs)
+            dates = {d.get("type"): d.get("iso-date") for d in a.findall("activity-date")}
+            start = dates.get("2") or dates.get("1") or ""
+            sec = a.find("sector[@vocabulary='1']")
+            if sec is None:
+                sec = a.find("sector")
+            dac = sec.get("code") if sec is not None else None
+            fin = a.find("default-finance-type"); fin_code = fin.get("code") if fin is not None else ""
+            uw = union_wide(text)
+            url = f"https://d-portal.org/ctrack.html#view=act&aid={aid}"
+            if uw:
+                add(inst, "iati-regional", aid, url, title, desc=text[:600], instrument=IATI_FIN(fin_code) if fin_code else "Unknown",
+                    sector_broad=broad_sector(dac=dac) if dac else broad_sector(text), sector_detail=SECTORS.get(dac, dac or ""), status="",
+                    date=start, amount_eur=amount, shares={uw: None}, method="single_country", basis=basis if amount else None,
+                    note=f"Regional operation through the {UNION[uw]}'s own institutions; counted {COUNTRIES[uw][1].split(' (')[0]}.")
+            else:
+                region = next((REGION_NAMES[c] for c in ("1030", "1028", "289", "298") if c in dict(regs)), "Africa")
+                add_regional(inst, "iati-regional", aid, url, title, region, year=start[:4], amount_eur=amount,
+                             sector_broad=broad_sector(dac=dac) if dac else broad_sector(text), instrument=IATI_FIN(fin_code) if fin_code else "Unknown",
+                             note=f"Amount: {basis} for the African regional share of the activity.")
+
+    # ---- EIB (its own signed-loans API; replaces the smaller IATI feed)
+    eib_file = RAW / "eib" / "loans.json"
+    if eib_file.exists():
+        for x in json.load(open(eib_file, encoding="utf-8")):
+            tags = x.get("primaryTags") or []
+            ccs = [t["value"] for t in tags if t.get("subType") == "countries" and t.get("value") in COUNTRIES]
+            if not ccs:
+                continue
+            info = x.get("additionalInformation") or []
+            amt = re.sub(r"[^\d]", "", info[0]) if info and isinstance(info[0], str) else ""
+            ts = info[1] if len(info) > 1 and isinstance(info[1], (int, float)) else x.get("startDate")
+            date = datetime.datetime.fromtimestamp(ts / 1000, datetime.UTC).strftime("%Y-%m") if ts else ""
+            sector = ", ".join(t["label"] for t in tags if t.get("subType") == "sectors")
+            title = x.get("title") or x["id"]
+            add("eib", "eib-api", x["id"], f"https://www.eib.org/en/projects/all/{x['id']}", title,
+                desc=x.get("description") or "", instrument="Equity" if re.search(r"\bFUND\b", title.upper()) else "Loan",
+                sector_broad=broad_sector(sector + " " + title), sector_detail=sector, status="Signed", date=date,
+                amount=float(amt) if amt else None, currency="EUR", shares={c: None for c in ccs},
+                method="single_country" if len(ccs) == 1 else "equal_split_estimate",
+                note="Signed amount as allocated to this country by the EIB. Instrument inferred: fund investments shown as equity, everything else as loans.")
+
+    # ---- EIB regional loans (Regional - Africa / West Africa / Central Africa)
+    eib_reg = RAW / "eib" / "regional.json"
+    if eib_reg.exists():
+        EIB_REG = {"A2": "West Africa", "A4": "Central Africa", "A1": "Africa"}
+        for x in json.load(open(eib_reg, encoding="utf-8")):
+            info = x.get("additionalInformation") or []
+            amt = re.sub(r"[^\d]", "", info[0]) if info and isinstance(info[0], str) else ""
+            ts = info[1] if len(info) > 1 and isinstance(info[1], (int, float)) else x.get("startDate")
+            date = datetime.datetime.fromtimestamp(ts / 1000, datetime.UTC).strftime("%Y-%m") if ts else ""
+            sector = ", ".join(t["label"] for t in (x.get("primaryTags") or []) if t.get("subType") == "sectors")
+            title = x.get("title") or x["id"]
+            text = title + " " + (x.get("description") or "")
+            uw = union_wide(text)
+            url = f"https://www.eib.org/en/projects/all/{x['id']}"
+            instr = "Equity" if re.search(r"\bFUND\b", title.upper()) else "Loan"
+            if uw:
+                add("eib", "eib-api", x["id"], url, title, desc=x.get("description") or "", instrument=instr,
+                    sector_broad=broad_sector(sector + " " + title), sector_detail=sector, status="Signed", date=date,
+                    amount=float(amt) if amt else None, currency="EUR", shares={uw: None}, method="single_country",
+                    note=f"EIB regional loan through the {UNION[uw]}'s own institutions; counted {COUNTRIES[uw][1].split(' (')[0]}.")
+            else:
+                add_regional("eib", "eib-api", x["id"], url, title, EIB_REG.get(x.get("_region"), "Africa"), year=date[:4],
+                             amount_eur=float(amt) if amt else None, sector_broad=broad_sector(sector + " " + title), instrument=instr,
+                             note="EIB regional loan; the share reaching Franc Zone countries is not published.")
+
+    # ---- Proparco
+    _proparco_ids = set()
+    for p in json.load(open(RAW / "proparco" / "projects.json")):
+        f = p.get("fields", {})
+        ctext = f.get("Countries_full") or p.get("countries") or ""
+        ccs = countries_in(ctext)
+        if not ccs:
+            if "Multi-country Africa" in ctext:
+                _a = re.sub(r"[^\d.]", "", (f.get("Financing amount (Euro)") or re.sub(r"[^\d.,]", "", p.get("amount_raw") or "")).replace(",", ""))
+                uw = union_wide(p["title"] + " " + " ".join(f.values()))
+                if uw:
+                    ccs = [uw]
+                else:
+                    add_regional("proparco", "proparco-web", f.get("Project number") or p["url"].rsplit("/", 1)[-1], p["url"], p["title"], "Africa",
+                                 year=p.get("year") or "", amount_eur=float(_a) if _a else None, sector_broad=broad_sector(" ".join(p["tags"])),
+                                 instrument=instrument_from(f.get("Financing tool", "")), note="Proparco multi-country Africa operation.")
+                    continue
+            else:
+                continue
+        amt = f.get("Financing amount (Euro)") or re.sub(r"[^\d.,]", "", p.get("amount_raw") or "")
+        amt = amt.replace(" ", "")
+        if "," in amt and "." not in amt:
+            amt = amt.split(",")[0]
+        amt = re.sub(r"[^\d.]", "", amt)
+        amount = float(amt) if amt else None
+        multi = len([c for c in ctext.split(",") if c.strip()]) > 1
+        method = "single_country" if not multi else "equal_split_estimate"
+        rec = f.get("Project number") or p["url"].rsplit("/", 1)[-1]
+        if rec in _proparco_ids:  # Proparco sometimes reuses a project number for a renewal: keep both deals
+            rec = rec + "-" + p["url"].rstrip("/").rsplit("/", 1)[-1][:40]
+        _proparco_ids.add(rec)
+        add("proparco", "proparco-web", rec, p["url"], p["title"], client=f.get("Customer", ""), instrument_detail=(f.get("Financing tool") or "")[:80],
+            client_domicile=f.get("Country of headquarters", ""),
+            instrument=instrument_from(f.get("Financing tool", "")), sector_broad=broad_sector(" ".join(p["tags"])),
+            sector_detail=", ".join(p["tags"]), status="Signed", date=p.get("year") or "",
+            amount=amount, currency="EUR", es=f.get("Environmental and social ranking", "")[:20],
+            shares={c: None for c in ccs}, method=method,
+            note=("Multi-country deal; countries listed: " + ctext[:300]) if multi else "")
+
+    # ---- BIO
+    MONTHS = {m: i for i, m in enumerate(["january", "february", "march", "april", "may", "june", "july", "august",
+                                          "september", "october", "november", "december"], 1)}
+    for p in json.load(open(RAW / "bio" / "projects.json")):
+        t = p["text"]
+        i = t.find("BIO investment portfolio")
+        body = t[i + len("BIO investment portfolio"):] if i >= 0 else t
+        m = re.match(r"\s*(.+?)\s+\1\s+(Debt|Equity|Mezzanine|Guarantee|Grant|[A-Za-z ]+?)\s*:\s*([A-Za-z]+)\s+(\d{4})", body)
+        title = m.group(1) if m else p["url"].rsplit("/", 1)[-1]
+        date = f"{m.group(4)}-{MONTHS.get(m.group(3).lower(), 6):02d}" if m else ""
+        am = re.search(r"Amount\s+([€$£]|[A-Z]{3})\s*([\d,\.]+)", body)
+        cur = {"€": "EUR", "$": "USD", "£": "GBP"}.get(am.group(1), am.group(1)) if am else "EUR"
+        amount = float(am.group(2).replace(",", "")) if am else None
+        loc = re.search(r"Beneficiary locations (.*?) Investment field", body)
+        ccs = countries_in(loc.group(1)) if loc else p["countries_filter"]
+        n_countries = len([x for x in re.split(r"[,:]", loc.group(1)) if x.strip() and x.strip() not in
+                           ("Africa", "Asia", "Latin America and Caribbean", "Middle East")]) if loc else len(ccs)
+        field = re.search(r"Investment field (.*?) Activity (.*?) Organisation (.*?) (?:Website|Domicile)", body)
+        dom = re.search(r"Domicile (.+?)(?: More investments| [A-Z][a-z]+ [a-z])", body)
+        typ = re.search(r"Type of investment (\w+)", body)
+        add("bio", "bio-web", p["url"].rsplit("/", 1)[-1], p["url"], title,
+            desc=body[body.find(date[:4]) + 4:][:400] if m else "", client=field.group(3) if field else title,
+            client_domicile=dom.group(1).strip()[:60] if dom else "",
+            instrument=instrument_from(typ.group(1) if typ else ""), sector_broad=broad_sector(
+                (field.group(1) + " " + field.group(2)) if field else ""),
+            sector_detail=(field.group(2) if field else "")[:100], status="Signed", date=date,
+            amount=amount, currency=cur, shares={c: None for c in ccs},
+            method="single_country" if n_countries <= 1 and len(ccs) == 1 else "equal_split_estimate",
+            note=f"Beneficiary locations span {n_countries} countries; WAEMU share estimated by equal split." if n_countries > 1 else "")
+
+    # ---- DEG (official CSV)
+    rows = list(csv.DictReader(io.StringIO(open(RAW / "deg" / "deginvest.csv", encoding="utf-8-sig").read()), delimiter=";"))
+    for i, r in enumerate(rows):
+        direct = countries_in(r["Country"])
+        mentioned = countries_in(" ".join([r["Customer description"] or "", r["Funding Objective"] or "", r["Reasons for financing"] or ""]))
+        if direct:
+            shares, method = {c: None for c in direct}, "single_country" if len(direct) == 1 else "equal_split_estimate"
+        elif r["Country"].strip().lower() in ("supraregional", "") and mentioned:
+            shares, method = {c: None for c in mentioned}, "regional_unallocated"
+        elif r["Country"].strip().lower() in ("supraregional", "") and "africa" in (r["Region"] or "").lower():
+            fm2 = re.match(r"([A-Z]{3})\s*([\d\.]+)", (r["Funding"] or "").strip())
+            sd2 = re.match(r"(\d{2})-(\d{4})", r["Signing Date"] or "")
+            eur2 = to_eur(float(fm2.group(2)), fm2.group(1), f"{sd2.group(2)}-{sd2.group(1)}" if sd2 else None)[0] if fm2 else None
+            uw = union_wide(" ".join(v or "" for v in r.values()))
+            if uw:
+                shares, method = {uw: None}, "single_country"
+            else:
+                add_regional("deg", "deg-csv", f"{i}-{re.sub(r'[^a-z0-9]+', '-', r['Customer Name'].lower())[:40]}", "https://deginvest-investments.de/",
+                             r["Customer Name"], "Sub-Saharan Africa", year=sd2.group(2) if sd2 else "", amount_eur=eur2,
+                             sector_broad=broad_sector(r["Sector"]), instrument=instrument_from(r["Investment Instrument"]),
+                             note="DEG supraregional Sub-Saharan Africa commitment.")
+                continue
+        else:
+            continue
+        fm = re.match(r"([A-Z]{3})\s*([\d\.]+)", (r["Funding"] or "").strip())
+        sd = re.match(r"(\d{2})-(\d{4})", r["Signing Date"] or "")
+        add("deg", "deg-csv", f"{i}-{re.sub(r'[^a-z0-9]+', '-', r['Customer Name'].lower())[:40]}",
+            "https://deginvest-investments.de/", r["Customer Name"], desc=r["Funding Objective"],
+            client=r["Customer Name"], client_domicile=r["Domiciliation"] or r["Country"],
+            instrument=instrument_from(r["Investment Instrument"]), sector_broad=broad_sector(r["Sector"]),
+            sector_detail=r["Sector"], status="Signed", date=f"{sd.group(2)}-{sd.group(1)}" if sd else "",
+            amount=float(fm.group(2)) if fm else None, currency=fm.group(1) if fm else "EUR",
+            es=r["Environmental & Social Category"], shares=shares, method=method,
+            note="Supraregional commitment; WAEMU countries mentioned in DEG's description, amount not allocated."
+            if method == "regional_unallocated" else "")
+
+    # ---- Finnfund & IFU (WordPress)
+    for key, inst in (("finnfund", "finnfund"), ("ifu", "ifu")):
+        d = json.load(open(RAW / key / "posts.json"))
+        seen_titles = set()
+        for p in d["posts"]:
+            terms = [(t["taxonomy"], html.unescape(t["name"])) for grp in p.get("_embedded", {}).get("wp:term", []) if isinstance(grp, list) for t in grp if isinstance(t, dict)]
+            if not terms:  # some sites don't embed terms: resolve ids via the saved term table
+                terms = [(tx, html.unescape(d["terms"].get(str(i), ""))) for tx in ("country", "region") for i in p.get(tx, []) or []]
+            title = html.unescape(p["title"]["rendered"])
+            if title.lower() in seen_titles:
+                continue  # Finnish/English duplicates
+            seen_titles.add(title.lower())
+            ctry = [n for tx, n in terms if tx in ("country", "region")]
+            ccs = countries_in(", ".join(ctry))
+            if not ccs:
+                continue
+            other = [c for c in ctry if not countries_in(c) and c not in ("Africa", "Afrika", "Africa (Regional)", "Global")]
+            amt = next((n for tx, n in terms if tx == "sum_of_investment"), None)
+            year = next((n for tx, n in terms if tx == "year_category"), "") or p["date"][:4]
+            sect = ", ".join(n for tx, n in terms if tx in ("venture_sector", "sector"))
+            inst_t = ", ".join(n for tx, n in terms if tx in ("venture_category", "instrument"))
+            # IFU's data feed still returns old addresses that its website now answers with "Page not found": link its live portfolio instead
+            link = "https://impactfund.dk/investment-portfolio/" if key == "ifu" else p["link"]
+            # amounts IFU's own feed does not publish, taken from public announcements: title keyword -> (amount EUR, instrument, source)
+            IFU_KNOWN = {"nsia": (25e6, "Subordinated debt", "https://www.africaprivateequitynews.com/p/impact-fund-denmark-backs-nsia-bank")}
+            known = next((v for k, v in IFU_KNOWN.items() if key == "ifu" and k in title.lower()), None)
+            if known and not (amt and amt.isdigit()):
+                amt, inst_t, link = str(int(known[0])), known[1], known[2]
+            add(inst, f"{key}-wp", str(p["id"]), link, title, client=title,
+                instrument=instrument_from(inst_t + (" fund" if "fund" in inst_t.lower() else "")),
+                sector_broad=broad_sector(sect), sector_detail=sect, status="Signed", date=str(year),
+                amount=float(amt) if amt and amt.isdigit() else None, currency="EUR", basis="band estimate" if (key == "finnfund" and amt and amt.isdigit()) else None,
+                shares={c: None for c in ccs}, method="single_country" if len(ccs) == 1 and not other else "equal_split_estimate",
+                note="Amount is the band published by Finnfund." if key == "finnfund" and amt else
+                     ("Amount from IFU's public announcement (not in its data feed)." if known else ("Amount not disclosed." if not amt else "")))
+
+    # ---- Editable templates: created once so they can be filled in directly on GitHub
+    for _name, _header in [("manual_entries.csv", "institution_id,title,client,countries,year,instrument,sector,amount,currency,source_url,note"),
+                           ("programmes_manual.csv", "programme_id,name,kind,countries,participants,amount_eur,period,description,source_url,note")]:
+        if not (OUT / _name).exists():
+            (OUT / _name).write_text(_header + "\n", encoding="utf-8")
+
+    # ---- Manual research sheet (ECAs, NPBs, JavaScript-only DFI sites). One row per deal.
+    # countries: ISO2 codes separated by | (e.g. SN|CI). Keep a source_url for every row.
+    manual = OUT / "manual_entries.csv"
+    KNOWN_INST = {i[0] for i in INST}
+    rejected = []
+    if manual.exists():
+        for i, r in enumerate(csv.DictReader(open(manual, encoding="utf-8-sig"))):
+            r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
+            if not any(r.values()):
+                continue
+            ccs = [c.strip().upper() for c in (r.get("countries") or "").split("|") if c.strip().upper() in COUNTRIES]
+            problems = []
+            if r.get("institution_id") not in KNOWN_INST:
+                problems.append(f"unknown institution_id '{r.get('institution_id')}' (see data/institutions.csv)")
+            if not ccs:
+                problems.append(f"no valid country code in '{r.get('countries')}' (use codes such as SN or CM|TD)")
+            amt_txt = (r.get("amount") or "").replace(" ", "")
+            if amt_txt and not amt_txt.replace(".", "", 1).isdigit():
+                problems.append(f"amount '{r.get('amount')}' must be digits only")
+            if (r.get("currency") or "EUR").upper() not in set(FX_FIXED) | {c for c, _ in FX}:
+                problems.append(f"currency '{r.get('currency')}' not supported")
+            if problems:
+                rejected.append({"row": i + 2, "title": r.get("title", ""), "problems": "; ".join(problems)})
+                continue
+            r["currency"] = (r.get("currency") or "EUR").upper()
+            r["amount"] = amt_txt
+            amt = float(r["amount"]) if (r.get("amount") or "").replace(".", "", 1).isdigit() else None
+            add(r["institution_id"], "manual", f"m{i}", r.get("source_url", ""), r.get("title", ""),
+                client=r.get("client", ""), instrument=r.get("instrument") or "Unknown",
+                sector_broad=broad_sector(r.get("sector", "")), sector_detail=r.get("sector", ""), status="Signed",
+                date=r.get("year", ""), amount=amt, currency=r.get("currency") or "EUR",
+                shares={c: None for c in ccs}, method="single_country" if len(ccs) == 1 else "equal_split_estimate",
+                note=r.get("note", ""))
+
+    # ---- Curated deals from press releases (institutions that publish no deal database). Amounts only when published.
+    CURATED_DEALS = [
+        # inst, record id, title, countries, year, instrument, sector, client, source, note
+        ("bgk", "wielton-ci-2020", "Export of 25 Wielton trailers to Côte d'Ivoire (purchase of export receivables)", "CI", "2020",
+         "Export finance", "Transport equipment", "Wielton S.A. (Polish exporter)", "https://kuke.com.pl/wiedza/bgk-i-kuke-wspieraja-afrykanski-kontrakt-wieltonu/",
+         "BGK bought the receivables of the export contract; amount not published."),
+        ("kuke", "wielton-ci-2020", "Insurance of Wielton's export contract for 25 trailers to Côte d'Ivoire", "CI", "2020",
+         "Guarantee", "Transport equipment", "Wielton S.A. (Polish exporter)", "https://kuke.com.pl/wiedza/bgk-i-kuke-wspieraja-afrykanski-kontrakt-wieltonu/",
+         "Export credit insurance; amount not published."),
+        ("bgk", "wielton-wa-buyer-credit", "Buyer credit for Wielton trailers and tractors sold to transport companies in Mali, Côte d'Ivoire, Togo and Benin", "ML CI TG BJ", "",
+         "Export finance", "Transport equipment", "West African transport companies", "https://www.trade.gov.pl/wiedza/biznesowy-wymiar-wspolpracy-polski-z-afryka-czesc-3-3/",
+         "Financing of foreign buyers of Polish goods; amounts and dates not published."),
+        ("bgk", "senegal-deferred-payment", "Two-year deferred payment financing for Senegalese buyers of Polish goods, including food products", "SN", "",
+         "Export finance", "Trade", "Senegalese importers", "https://www.trade.gov.pl/wiedza/biznesowy-wymiar-wspolpracy-polski-z-afryka-czesc-3-3/",
+         "Amount and date not published."),
+    ]
+    for inst, rid, title, ccs, year, instrument, sector, client, src, note in CURATED_DEALS:
+        cc_list = ccs.split()
+        add(inst, "curated", rid, src, title, client=client, instrument=instrument, sector_broad=broad_sector(sector),
+            sector_detail=sector, status="Signed", date=year, amount=None, shares={c: None for c in cc_list},
+            method="single_country" if len(cc_list) == 1 else "equal_split_estimate", note=note)
+
+    # ---- COFIDES (Spain), from its filtered project list
+    cof_file = RAW / "cofides" / "projects.json"
+    if cof_file.exists():
+        seen_cof = set()
+        for r in json.load(open(cof_file, encoding="utf-8")):
+            ccs = countries_in(r["country"]) or [r["cc"]]
+            key = r["name"]
+            if key in seen_cof:
+                continue
+            seen_cof.add(key)
+            add("cofides", "cofides-web", re.sub(r"[^a-z0-9]+", "-", key.lower())[:50], r["url"], key, desc=r["activity"], client=key,
+                instrument=instrument_from(r["instrument"]), sector_broad=broad_sector(r["sector"] + " " + r["activity"]),
+                sector_detail=r["sector"], status="Signed", shares={c: None for c in ccs},
+                method="single_country" if len(ccs) == 1 else "equal_split_estimate", note="Amount not published by COFIDES.")
+
+    # ---- More curated deals from public sources (round 2). Amounts as published; None when not published.
+    CURATED_DEALS_2 = [
+        # inst, id, title, countries, year, instrument, sector, client, amount, currency, source, note
+        ("sofid", "ci-projects-2010-2022", "SOFID-financed projects in Côte d'Ivoire, 2010–2022 (sanitation and waste management; automotive industry)", "CI", "", "Loan",
+         "Water and sanitation", "Ivorian companies (not published)", None, "EUR",
+         "https://www.sofid.pt/wp-content/uploads/2023/04/Relatorio-e-Contas-2022-Sofid-1.pdf",
+         "SOFID's own lending amount is not published. Its 2022 annual report states that the projects it financed in Côte d'Ivoire in 2010–2022 represent €51m of total investment (28% of the €182m of projects it took part in), in sanitation and waste management and the automotive industry; SOFID itself financed about €47m across all countries."),
+        ("swedfund", "cofina-2024", "Loan to COFINA for MSME and women-entrepreneur finance in Côte d'Ivoire and Senegal", "CI SN", "2024", "Loan",
+         "Financial inclusion SME", "Compagnie Financière Africaine (COFINA)", 20e6, "EUR",
+         "https://www.mynewsdesk.com/swedfund/pressreleases/closing-msme-finance-gap-in-cote-divoire-and-senegal-3354367", "Split equally between the two countries."),
+        ("swedfund", "bbm-2024", "Loan to Teyliom Finance for Bridge Bank Microfinance, Côte d'Ivoire", "CI", "2024", "Loan",
+         "Microfinance SME", "Teyliom Finance / Bridge Bank Microfinance", 5e6, "USD",
+         "https://www.avca.africa/news-insights/member-news/swedfunds-investment-fuels-financial-inclusion-in-west-africa/", "Co-investment with BluePeak (USD 25m in total)."),
+        ("bpifrance-ae", "air-senegal-2019", "Export credit guarantee for Airbus aircraft delivered to Air Sénégal", "SN", "2019", "Guarantee",
+         "Air transport", "Air Sénégal", None, "EUR", "https://www.bpifrance.fr/download/media-file/69978", "Amount not published in the source."),
+        ("sace", "benin-push-2024", "Guarantee on a €120m financing for Benin's Ministry of Finance (Push Strategy)", "BJ", "2024", "Guarantee",
+         "Budget public finance", "Ministry of Finance of Benin", 120e6, "EUR",
+         "https://www.teleborsa.it/News/2024/07/24/sace-prima-operazione-di-push-strategy-in-benin-garanzia-su-finanziamento-da-120-milioni-di-euro-83.html", "Amount is the guaranteed financing."),
+        ("sace", "togo-agri-machinery", "Guarantee on a €78.3m financing for Italian agricultural machinery (€100m contract)", "TG", "", "Guarantee",
+         "Agriculture equipment", "Togolese buyer", 78.3e6, "EUR",
+         "https://www.ilviaggiomagazine.it/piano-mattei-sogno-o-realta-il-viceministro-cirielli-tracciata-la-strada-ora-velocizziamo-i-progetti/", "Under the Mattei Plan; date not stated in the source."),
+        ("cdp", "ci-agropole-north", "Co-financing of an agropole in northern Côte d'Ivoire", "CI", "2026", "Loan",
+         "Agriculture agro-industry", "Government of Côte d'Ivoire", None, "EUR",
+         "https://news.abidjan.net/articles/749230/financement-du-developpement-la-cassa-depositi-e-prestiti-ouvre-un-bureau-a-abidjan", "Amount and instrument not published; CDP opened an Abidjan office in 2026."),
+        ("eifo", "taiba-ndiaye-2018", "Guarantee on a €140m export loan for the Taiba N'Diaye wind farm (Vestas turbines)", "SN", "2018", "Guarantee",
+         "Wind energy", "Parc Eolien Taiba N'Diaye (Lekela)", 140e6, "EUR",
+         "https://www.nsenergybusiness.com/projects/taiba-ndiaye-wind-farm-senegal/", "Guaranteed by EKF, now EIFO."),
+        ("credendo", "cotonou-coast-2018", "Insurance of a €43.5m financing for coastal protection works in Cotonou", "BJ", "2018", "Guarantee",
+         "Coastal protection climate adaptation", "Republic of Benin", 43.5e6, "EUR",
+         "https://iciec.isdb.org/wp-content/uploads/2020/12/2018-en.pdf", "Listed in ICIEC's 2018 annual report with Credendo as client."),
+    ]
+    for inst, rid, title, ccs, year, instrument, sector, client, amount, cur, src, note in CURATED_DEALS_2:
+        cc_list = ccs.split()
+        add(inst, "curated", rid, src, title, client=client, instrument=instrument, sector_broad=broad_sector(sector), sector_detail=sector,
+            status="Signed", date=year, amount=amount, currency=cur, shares={c: None for c in cc_list},
+            method="single_country" if len(cc_list) == 1 else "equal_split_estimate", note=note,
+            basis="published in press release" if amount else None)
+
+    # ---- OeEB (Austria): project pages that name a Franc Zone country
+    oeeb_file = RAW / "oeeb" / "projects.json"
+    if oeeb_file.exists():
+        WAEMU_CC = [c for c in COUNTRIES if UNION[c] == "WAEMU"]
+        for pjt in json.load(open(oeeb_file, encoding="utf-8")):
+            t, f = pjt["text"], pjt["fields"]
+            name = f.get("Project name") or pjt["url"].rsplit("/", 1)[-1]
+            ccs = countries_in(t)
+            is_boad = "BOAD" in name or "Ouest Africaine" in name
+            if is_boad:
+                ccs = ["XW"]
+            if not ccs:
+                continue  # supra-regional facilities that name no Franc Zone country
+            m = re.search(r"(?:OeEB project volume|Project volume)\s+(EUR|USD)\s+([\d.,]+)\s*(million|thousand)?", t, re.I)
+            amount = float(m.group(2).replace(",", "")) * {"million": 1e6, "thousand": 1e3}.get((m.group(3) or "").lower(), 1) if m else None
+            cur = m.group(1).upper() if m else "EUR"
+            pc = re.search(r"Project country\s+([A-Z][A-Za-z' -]+?)(?:\s+Project|\s+OeEB|$)", t)
+            country_field = f.get("Country") or (pc.group(1) if pc else "")
+            listed = [x for x in re.split(r",|\band\b", re.sub(r"\(.*?\)", "", country_field)) if x.strip()]
+            if is_boad:
+                shares, method, note = {"XW": None}, "single_country", "Credit line to the WAEMU's development bank; counted WAEMU-wide."
+            elif country_field and len(listed) == 1 and len(ccs) == 1:
+                shares, method, note = {ccs[0]: None}, "single_country", ""
+            elif country_field:
+                shares, method = {c: 100.0 / len(listed) for c in ccs}, "equal_split_estimate"
+                note = f"OeEB lists {len(listed)} countries ({country_field}); the Franc Zone share is estimated by equal split."
+            else:
+                n_named = len(ccs)
+                for sent in re.split(r"(?<=[.;])\s+", t):  # the sentence that lists the countries: "... in X, Y and Z."
+                    if countries_in(sent):
+                        seg = re.split(r"\bin\s+(?=[A-ZÀ-Ý])", sent)[-1]
+                        seg = re.split(r"\.|;|, as well| as well|\(", seg)[0]
+                        items = [x.strip() for x in re.split(r",|\band\b", seg) if x.strip()[:1].isupper()]
+                        n_named = max(n_named, len(items))
+                        break
+                if n_named and n_named <= 3 and "other countries" not in t and "including countries such as" not in t:
+                    shares, method = {c: 100.0 / n_named for c in ccs}, "equal_split_estimate"
+                    note = f"Operation spans {n_named} named countries; the Franc Zone share is estimated by equal split."
+                else:
+                    shares, method = {c: None for c in ccs}, "regional_unallocated"
+                    note = "Regional or pan-African operation that names Franc Zone countries; amount not allocated to them."
+            add("oeeb", "oeeb-web", pjt["url"].rsplit("/", 1)[-1].replace(".html", ""), pjt["url"], name,
+                desc=t[:400], client=(f.get("Project partner(s)") or name)[:80], instrument=instrument_from(f.get("Service", "")),
+                sector_broad=broad_sector(f.get("Sector", "") + " " + name + " " + t[:600]), sector_detail=f.get("Sector", "")[:80],
+                status="Signed", date=pjt.get("date", ""), amount=amount, currency=cur, shares=shares, method=method, note=note)
+
+    # ---- EU-Africa Infrastructure Trust Fund (EU-AITF): every grant whose countries the fund's 2019 annual report lists,
+    # with net approved amounts; grants approved later and cancellations taken from the fund's grant list.
+    AITF_SRC = "https://www.eu-africa-infrastructure-tf.net/activities/grant-operations.pdf"
+    AITF_REPORT = "https://www.eib.org/attachments/country/eu_africa_infrastructure_trust_fund_annual_report_2019_en.pdf"
+    AITF_TYPE = {"IG": "Investment grant", "TA": "Technical assistance grant", "IRS": "Interest rate subsidy", "DG": "Direct grant",
+                 "FI": "Financial instrument", "MS": "Grant"}
+    AITF_RECS = [{'name': 'CLSG Interconnection Project', 'type': 'TA', 'lead': 'EIB', 'amount': 2951980.0, 'year': '2007', 'status': 'Completed', 'kind': 'split', 'shares': {'CI': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Felou Hydropower plant', 'type': 'IRS', 'lead': 'EIB', 'amount': 6319083.5, 'year': '2007', 'status': 'Completed', 'kind': 'split', 'shares': {'ML': 33.33, 'SN': 33.33}, 'n': 3, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Update of the WAPP Masterplan', 'type': 'TA', 'lead': 'EIB', 'amount': 1306623.75, 'year': '2009', 'status': 'Completed', 'kind': 'regional', 'shares': {}, 'n': 14, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Benin - Togo Power Rehabilitation', 'type': 'IRS', 'lead': 'EIB', 'amount': 2250000.0, 'year': '2009', 'status': 'Ongoing', 'kind': 'allfz', 'shares': {'BJ': 50.0, 'TG': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'ECOWAS Electricity Regulation (ERERA)', 'type': 'TA', 'lead': 'AFD', 'amount': 1700000.0, 'year': '2009', 'status': 'Completed', 'kind': 'regional', 'shares': {}, 'n': 15, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Port de Pointe Noire (PAPN)', 'type': 'IRS', 'lead': 'AFD', 'amount': 5592803.0, 'year': '2009', 'status': 'Completed', 'kind': 'split', 'shares': {'CF': 25.0, 'TD': 25.0, 'CG': 25.0}, 'n': 4, 'sector': 'Transport', 'region': 'Central Africa'}, {'name': 'Sambangalou Hydro Power Plant', 'type': 'TA', 'lead': 'AFD', 'amount': 290415.0, 'year': '2009', 'status': 'Completed', 'kind': 'split', 'shares': {'GW': 25.0, 'SN': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Port de Pointe Noire (PAPN)', 'type': 'TA', 'lead': 'AFD', 'amount': 1719287.0, 'year': '2009', 'status': 'Completed', 'kind': 'split', 'shares': {'CF': 25.0, 'TD': 25.0, 'CG': 25.0}, 'n': 4, 'sector': 'Transport', 'region': 'Central Africa'}, {'name': 'WAPP - Coastal Backbone transmission line', 'type': 'TA', 'lead': 'EIB', 'amount': 1753979.0, 'year': '2009', 'status': 'Completed', 'kind': 'split', 'shares': {'CI': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Feasibility study for the Western part of Umojanet', 'type': 'TA', 'lead': 'AFD', 'amount': 1104961.88, 'year': '2010', 'status': 'Completed', 'kind': 'regional', 'shares': {}, 'n': 10, 'sector': 'ICT', 'region': 'West Africa'}, {'name': 'AXIS - The African Internet Exchange System', 'type': 'TA', 'lead': 'Lux-Dev', 'amount': 5100000.0, 'year': '2010', 'status': 'Ongoing', 'kind': 'regional', 'shares': {}, 'n': 23, 'sector': 'ICT', 'region': 'Sub-Saharan Africa'}, {'name': 'Capacity building for BOAD (focused on climate change, environmental and social issues in project financing)', 'type': 'TA', 'lead': 'EIB', 'amount': 900000.0, 'year': '2010', 'status': 'Ongoing', 'kind': 'union', 'shares': {'XW': None}, 'n': 8, 'sector': 'Multisector', 'region': 'West Africa'}, {'name': 'Satellite enhanced Telemedicine and e-Health for Sub- Saharan Africa (eHSA)', 'type': 'TA', 'lead': 'Lux-Dev', 'amount': 4000000.0, 'year': '2010', 'status': 'Completed', 'kind': 'regional', 'shares': {}, 'n': 1, 'sector': 'ICT', 'region': 'Sub-Saharan Africa'}, {'name': 'Access to Douala', 'type': 'IRS', 'lead': 'AFD', 'amount': 1314257.88, 'year': '2010', 'status': 'Completed', 'kind': 'single', 'shares': {'CM': None}, 'n': 1, 'sector': 'Transport', 'region': 'Central Africa'}, {'name': 'Interconnection Bolgatanga- Ouagadougou', 'type': 'IRS', 'lead': 'AFD', 'amount': 169702.63, 'year': '2011', 'status': 'Completed', 'kind': 'split', 'shares': {'BF': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Interconnection Bolgatanga- Ouagadougou', 'type': 'IRS', 'lead': 'EIB', 'amount': 231703.31, 'year': '2011', 'status': 'Completed', 'kind': 'split', 'shares': {'BF': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Interconnection Bolgatanga- Ouagadougou', 'type': 'TA', 'lead': 'AFD', 'amount': 4800000.0, 'year': '2011', 'status': 'Ongoing', 'kind': 'split', 'shares': {'BF': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'CLSG Interconnection Project', 'type': 'TA', 'lead': 'EIB', 'amount': 1500000.0, 'year': '2011', 'status': 'Completed', 'kind': 'split', 'shares': {'CI': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'WAPP Power Interconnection in West Africa (Ghana-Burkina Faso-Mali)', 'type': 'TA', 'lead': 'AFD', 'amount': 1200000.0, 'year': '2011', 'status': 'Ongoing', 'kind': 'split', 'shares': {'BF': 33.33, 'ML': 33.33}, 'n': 3, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Development and implementation of a Social and Environmental Management System (SEMS) at BOAD', 'type': 'TA', 'lead': 'AfDB', 'amount': 400000.0, 'year': '2011', 'status': 'Ongoing', 'kind': 'union', 'shares': {'XW': None}, 'n': 8, 'sector': 'Multisector', 'region': 'West Africa'}, {'name': 'Togo-Burkina Faso Road Corridor: Lome- Ouaga Road and Transport Facilitation Project', 'type': 'TA', 'lead': 'AfDB', 'amount': 2340000.0, 'year': '2012', 'status': 'Ongoing', 'kind': 'allfz', 'shares': {'BF': 50.0, 'TG': 50.0}, 'n': 2, 'sector': 'Transport', 'region': 'West Africa'}, {'name': 'ASECNA', 'type': 'TA', 'lead': 'EIB', 'amount': 2000000.0, 'year': '2012', 'status': 'Ongoing', 'kind': 'regional', 'shares': {}, 'n': 17, 'sector': 'Transport', 'region': 'Sub-Saharan Africa'}, {'name': 'Africa Energy Guarantee Facility (AEGF)', 'type': 'TA', 'lead': 'EIB', 'amount': 1000000.0, 'year': '2012', 'status': 'Ongoing', 'kind': 'regional', 'shares': {}, 'n': 11, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'CLSG Interconnection Project', 'type': 'DG', 'lead': 'AfDB', 'amount': 10000000.0, 'year': '2012', 'status': 'Ongoing', 'kind': 'split', 'shares': {'CI': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'CLSG Interconnection Project', 'type': 'IRS', 'lead': 'EIB', 'amount': 12500000.0, 'year': '2012', 'status': 'Ongoing', 'kind': 'split', 'shares': {'CI': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Congo-Gabon: Brazzaville- Libreville road Transport Facilitation Project', 'type': 'TA', 'lead': 'AfDB', 'amount': 3402100.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'allfz', 'shares': {'GA': 50.0, 'CG': 50.0}, 'n': 2, 'sector': 'Transport', 'region': 'Central Africa'}, {'name': 'Rural Roads Infrastructures Development (2RID)', 'type': 'TA', 'lead': 'CDP', 'amount': 4579050.0, 'year': '2015', 'status': 'Ongoing', 'kind': 'split', 'shares': {'NE': 50.0}, 'n': 2, 'sector': 'Transport', 'region': 'West Africa'}, {'name': 'ASECNA - Programme EGNOS', 'type': 'TA', 'lead': 'AFD', 'amount': 5000000.0, 'year': '2016', 'status': 'Ongoing', 'kind': 'regional', 'shares': {}, 'n': 17, 'sector': 'Transport', 'region': 'Sub-Saharan Africa'}, {'name': 'Niger Electricity Access II (NELACEP II)', 'type': 'IG', 'lead': 'EIB', 'amount': 18200000.0, 'year': '2018', 'status': 'Cancelled', 'kind': 'single', 'shares': {'NE': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Extension of NIGELEC Networks', 'type': 'IG', 'lead': 'AFD', 'amount': 11000000.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'single', 'shares': {'NE': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'SUNREF – West Africa Phase I', 'type': 'IG', 'lead': 'AFD', 'amount': 3000000.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'allfz', 'shares': {'CI': 14.29, 'SN': 14.29, 'BF': 14.29, 'TG': 14.29, 'BJ': 14.29, 'GW': 14.29, 'NE': 14.29}, 'n': 7, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'SUNREF – West Africa Phase I', 'type': 'TA', 'lead': 'AFD', 'amount': 1500000.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'allfz', 'shares': {'CI': 14.29, 'SN': 14.29, 'BF': 14.29, 'TG': 14.29, 'BJ': 14.29, 'GW': 14.29, 'NE': 14.29}, 'n': 7, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Clean Cooking Program for Africa (GLPGP)', 'type': 'TA', 'lead': 'KfW', 'amount': 1700000.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'split', 'shares': {'CM': 25.0}, 'n': 4, 'sector': 'Energy', 'region': 'Central Africa'}, {'name': 'Access to Electricity in the Atlantique Province in Benin', 'type': 'IG', 'lead': 'AFD', 'amount': 20000000.0, 'year': '2013', 'status': 'Ongoing', 'kind': 'single', 'shares': {'BJ': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Solar Hybridization to Increase National Electrification - SHINE', 'type': 'IG', 'lead': 'AFD', 'amount': 14400000.0, 'year': '2015', 'status': 'Cancelled', 'kind': 'single', 'shares': {'ML': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Solar Hybridization to Increase National Electrification - SHINE', 'type': 'TA', 'lead': 'AFD', 'amount': 3600000.0, 'year': '2015', 'status': 'Ongoing', 'kind': 'single', 'shares': {'ML': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Djermaya Solar', 'type': 'FI', 'lead': 'PIDG', 'amount': 6350000.0, 'year': '2016', 'status': 'Ongoing', 'kind': 'single', 'shares': {'TD': None}, 'n': 1, 'sector': 'Energy', 'region': 'Central Africa'}, {'name': 'Rehabilitation of the Cotton Road Djougou- Pehunco-Kérou- Banikoara', 'type': 'IG', 'lead': 'AfDB', 'amount': 9400000.0, 'year': '2019', 'status': 'Ongoing', 'kind': 'single', 'shares': {'BJ': None}, 'n': 1, 'sector': 'Transport', 'region': 'West Africa'}, {'name': 'Togo Cizo Pay- As-You-Go Solar Electrification Project For Rural Populations', 'type': 'IG', 'lead': 'AfDB', 'amount': 9990000.0, 'year': '2019', 'status': 'Ongoing', 'kind': 'single', 'shares': {'TG': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'Rehabilitation of RN1 and RN2 road sections and construction of the Maroua bypass routes', 'type': 'IG', 'lead': 'AfDB', 'amount': 30000000.0, 'year': '2022', 'status': 'Approved', 'kind': 'single', 'shares': {'CM': None}, 'n': 1, 'sector': 'Transport', 'region': 'Central Africa'}, {'name': 'EIB technical assistance in sub-Saharan Africa', 'type': 'TA', 'lead': 'EIB', 'amount': 14700000.0, 'year': '2020', 'status': 'Approved', 'kind': 'regional', 'shares': {}, 'n': 0, 'sector': 'Multisector', 'region': 'Sub-Saharan Africa'}, {'name': 'Mauritania - Senegal interconnection', 'type': 'TA', 'lead': '', 'amount': 5500000.0, 'year': '', 'status': 'Cancelled', 'kind': 'split', 'shares': {'SN': 50.0}, 'n': 2, 'sector': 'Energy', 'region': 'West Africa'}, {'name': 'ESIA for the Gouina hydropower plant (Mali)', 'type': 'TA', 'lead': '', 'amount': 1000000.0, 'year': '', 'status': 'Cancelled', 'kind': 'single', 'shares': {'ML': None}, 'n': 1, 'sector': 'Energy', 'region': 'West Africa'}]
+    AITF_FZ = []  # used for the Programmes view
+    for r in AITF_RECS:
+        rid = re.sub(r"[^a-z0-9]+", "-", (r["name"] + " " + r["type"] + " " + r["year"]).lower())[:70]
+        src = AITF_REPORT if r["year"] and int(r["year"]) <= 2019 and r["status"] != "Cancelled" else AITF_SRC
+        detail = AITF_TYPE.get(r["type"], "Grant")
+        lead = f", lead financier {r['lead']}" if r["lead"] else ""
+        if r["kind"] == "regional":
+            add_regional("eu-aitf", "eu-aitf", rid, src, r["name"], r["region"], year=r["year"], amount_eur=r["amount"],
+                         sector_broad=broad_sector(r["sector"] + " " + r["name"]), instrument="Grant", note=f"EU-AITF {detail.lower()}{lead}.")
+            continue
+        shares = r["shares"] if r["kind"] != "union" else {"XW": None}
+        method = "single_country" if r["kind"] in ("single", "union") else "equal_split_estimate"
+        if r["status"] == "Cancelled":
+            add("eu-aitf", "eu-aitf", rid, src, r["name"], client=f"Lead financier: {r['lead'] or 'not stated'}", instrument="Grant",
+                instrument_detail=detail, sector_broad=broad_sector(r["sector"] + " " + r["name"]), sector_detail=r["sector"], status="Cancelled",
+                date=r["year"], amount=None, shares=shares, method="cancelled",
+                note=f"Cancelled: approved for €{r['amount'] / 1e6:.2f}m but never paid, so not counted in any total.")
+            continue
+        if r["kind"] == "union":
+            note = "Through the WAEMU's development bank (BOAD): counted WAEMU-wide."
+        elif method == "equal_split_estimate":
+            note = f"The fund lists {r['n']} countries; the Franc Zone share is estimated by equal split."
+        else:
+            note = ""
+        add("eu-aitf", "eu-aitf", rid, src, r["name"], client=f"Lead financier: {r['lead']}", instrument="Grant" if r["type"] != "FI" else "Loan",
+            instrument_detail=detail, sector_broad=broad_sector(r["sector"] + " " + r["name"]), sector_detail=r["sector"], status=r["status"],
+            date=r["year"], amount=r["amount"], currency="EUR", shares=shares, method=method,
+            basis="net approved grant (EU-AITF annual report)" if src == AITF_REPORT else "approved grant (EU-AITF grant list)",
+            note=(f"EU-AITF {detail.lower()}{lead}. " + note).strip())
+        AITF_FZ.append((r, shares, detail))
+    for r in regional:  # contributions INTO the fund: part of this money is the grants listed above
+        if re.search(r"infrastructure trust fund", r["title"], re.I) and r["institution_id"] != "eu-aitf":
+            r["note"] = (r["note"] + " Contribution to the EU-Africa Infrastructure Trust Fund: its Franc Zone grants are listed separately under EU-AITF, so do not add the two.").strip()
+
+    # ---- EU Emergency Trust Fund for Africa (EUTF): programmes in Franc Zone countries
+    SLC_OTHERS = re.compile(r"Mauritani|Nigeria|Ghana|\bGuin[eé]e?\b(?!-| Bissau| [EÉ]quatoriale| Equatorial)|Gambi|Liberia|Sierra Leone|Morocco|Libya|Algeria|Tunisia|Egypt", re.I)
+    EUTF_PAGE = {"burkina-faso": "BF", "mali": "ML", "niger": "NE", "tchad": "TD", "cote-divoire": "CI", "senegal": "SN", "cameroun": "CM"}
+    eutf_file = RAW / "eutf" / "programmes.json"
+    if eutf_file.exists():
+        for pr in json.load(open(eutf_file, encoding="utf-8")):
+            locs = pr.get("locations") or ""
+            ccs = [c for c in countries_in(locs) if c in COUNTRIES]
+            n_other = len(set(m.group(0).lower()[:5] for m in SLC_OTHERS.finditer(locs)))
+            if not ccs:
+                ccs = [EUTF_PAGE[p] for p in pr.get("country_pages", []) if p in EUTF_PAGE]
+                n_other = 0
+            if not ccs:
+                continue
+            n_total = len(ccs) + n_other
+            shares = {c: (None if n_total == 1 else round(100.0 / n_total, 2)) for c in ccs}
+            add("eu-eutf", "eutf-web", pr.get("ref") or re.sub(r"[^a-z0-9]+", "-", pr["url"].rsplit("/", 1)[-1].lower())[:60], pr["url"], pr["title"],
+                client=(pr.get("partner") or "")[:150], instrument="Grant", instrument_detail="Trust fund grant",
+                sector_broad=broad_sector((pr.get("theme") or "") + " " + pr["title"]), sector_detail=(pr.get("theme") or "")[:100], status="Approved",
+                date=pr.get("start_year") or "", amount=pr.get("amount"), currency="EUR", shares=shares,
+                method="single_country" if n_total == 1 else "equal_split_estimate", basis="EU contribution (EUTF programme page)",
+                note=("EU Emergency Trust Fund for Africa programme" + (f"; implemented by {pr['partner'][:80]}" if pr.get("partner") else "") + ". "
+                      + ("" if n_total == 1 else f"Covers {n_total} countries; the Franc Zone share is estimated by equal split.")).strip())
+
+    # ---- ElectriFI and AgriFI (EU-funded investment facilities managed by EDFI Management Company)
+    OTHER_CTRY = re.compile(r"Burundi|Zambia|Kenya|\bDRC\b|Haiti|India|Myanmar|Ecuador|Nicaragua|Peru|Ghana|Nigeria|Rwanda|Uganda|Cambodia|Indonesia|Madagascar|"
+                            r"Tanzania|Mozambique|Malawi|Ethiopia|Sierra Leone|Liberia|Guinea(?!-Bissau)|Somalia|Sudan|Zimbabwe|Namibia|Pacific|Philippines", re.I)
+    def _eur_amount(txt, year):
+        txt = txt or ""
+        m = re.search(r"\(EUR\s*([\d.,]+)\s*m", txt)
+        if m:
+            return float(m.group(1).replace(",", "")) * 1e6
+        tot = 0.0
+        for cur, num, unit in re.findall(r"(EUR|USD|€)\s*([\d.,]+)\s*(million|m\b|M\b)?", txt):
+            val = float(num.replace(",", "")) if num.count(",") != 1 or "." in num else float(num.replace(",", ""))
+            val = val * 1e6 if (unit or val < 1000) else val
+            tot += to_eur(val, "USD", f"{year}-06")[0] if cur == "USD" else val
+        return tot or None
+    edfi_file = RAW / "edfimc" / "projects.json"
+    if edfi_file.exists():
+        for pjt in json.load(open(edfi_file, encoding="utf-8")):
+            f = pjt["fields"]
+            ctext = f.get("Country") or pjt["card"]
+            ccs = [c for c in countries_in(ctext) if c in COUNTRIES]
+            if not ccs:
+                continue
+            n_total = len(ccs) + len(set(m.group(0).lower() for m in OTHER_CTRY.finditer(ctext)))
+            year = (re.search(r"20\d\d", f.get("Year of Investment", "") or pjt["card"]) or re.search(r"", "")).group(0)
+            instr_txt = f.get("Financial Instrument") or f.get("Investment type") or ""
+            instrument = "Equity" if re.search(r"equity", instr_txt, re.I) else "Loan" if re.search(r"debt|loan|financ", instr_txt, re.I) else "Unknown"
+            amount = _eur_amount(f.get("Amount", ""), year or "2020")
+            shares = {c: (None if n_total == 1 else round(100.0 / n_total, 2)) for c in ccs}
+            name = pjt["name"].title()
+            add("edfi-mc", "edfimc-web", pjt["url"].rstrip("/").rsplit("/", 1)[-1], pjt["url"], f"{name} ({'ElectriFI' if pjt['facility'] == 'electrifi' else 'AgriFI'})",
+                client=name, instrument=instrument, instrument_detail=instr_txt[:60], sector_broad=broad_sector((f.get("Sector") or "") + " " + pjt["facility"]),
+                sector_detail=f.get("Sector", ""), status=f.get("Status", "")[:20], date=year or "", amount_eur=amount, shares=shares,
+                method="single_country" if n_total == 1 else "equal_split_estimate", basis="investment amount (EDFI MC project page)" if amount else None,
+                note=("EU-funded facility managed by EDFI Management Company; the Commission's payments into its country windows are not counted separately. "
+                      + ("" if n_total == 1 else f"Covers {n_total} countries; the Franc Zone share is estimated by equal split.")).strip())
+
+    # ---- EU blending grants (Commission's list of board-approved blending operations): tag records already counted, add the rest
+    BLENDING_SRC = "https://international-partnerships.ec.europa.eu/document/download/555e79f7-177a-44c9-82a7-925240597c68_en?filename=board-approved-intpa-blending-operations-as-of-2021_en.pdf"
+    BLENDING = [{'facility': 'AIP', 'country': 'Guinea-Bissau', 'year': '2024', 'lead': 'EIB', 'sector': 'Transport', 'title': 'Top-up of Investment Grant for Guinea-Bissau: Safim-', 'total_m': 30.55, 'eu_m': 7.55, 'type': 'Investment Grant'}, {'facility': 'AIP', 'country': 'Gabon', 'year': '2024', 'lead': 'AFD', 'sector': 'Transport', 'title': 'Programme de Remise à Niveau du Transgabonais (phase', 'total_m': 595.0, 'eu_m': 30.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Cameroon', 'year': '2024', 'lead': 'EIB', 'sector': 'Agriculture', 'title': 'Grant to Cameroon Green African Agriculture Value Chain', 'total_m': 53.0, 'eu_m': 3.0, 'type': 'Interest Rate Subsidy'}, {'facility': 'AIP', 'country': 'Ivory Coast', 'year': '2024', 'lead': 'KfW', 'sector': 'Energy', 'title': 'Renewable Energy and Energy Efficiency in Côte d´Ivoire -', 'total_m': 220.16, 'eu_m': 44.41, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Ivory Coast', 'year': '2024', 'lead': 'KfW', 'sector': 'Energy', 'title': 'Energy for the sustainable development of Eastern Côte', 'total_m': 39.99, 'eu_m': 9.9, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Senegal', 'year': '2023', 'lead': 'AFD', 'sector': 'Agriculture', 'title': 'Financement agricole et transition durable - La Banque', 'total_m': 24.99, 'eu_m': 4.99, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Senegal', 'year': '2023', 'lead': 'AFD', 'sector': 'Environment', 'title': 'Projet de dépollution de la Baie de Hann à Dakar - TOP UP', 'total_m': 102.99, 'eu_m': 6.5, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Togo', 'year': '2023', 'lead': 'FMO', 'sector': 'Mixed', 'title': 'Togo Nexus Country Window (“Nexus”)', 'total_m': 24.8, 'eu_m': 10.0, 'type': 'Equity/Technical Assistance'}, {'facility': 'AIP', 'country': 'Guinea-Bissau', 'year': '2023', 'lead': 'EIB', 'sector': 'Transport', 'title': 'Investment Grant for the Guinea-Bissau Section of the', 'total_m': 182.9, 'eu_m': 30.6, 'type': 'Investment Grant'}, {'facility': 'AIP', 'country': 'Senegal', 'year': '2023', 'lead': 'EIB', 'sector': 'Transport', 'title': 'Investment Grant for Dakar Public Transport Network', 'total_m': 354.9, 'eu_m': 20.0, 'type': 'Investment Grant'}, {'facility': 'AIP', 'country': 'Benin', 'year': '2023', 'lead': 'AFD', 'sector': 'Agriculture', 'title': 'Projet d’appui au développement et aux investissements', 'total_m': 38.01, 'eu_m': 8.01, 'type': 'Technical Assistance'}, {'facility': 'AIP', 'country': 'Chad', 'year': '2023', 'lead': 'EIB', 'sector': 'Transport', 'title': 'EU Support for Modernisation du Reseau Routier au Tchad', 'total_m': 283.83, 'eu_m': 35.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Niger', 'year': '2022', 'lead': 'AFD', 'sector': 'Energy', 'title': 'PREDAC', 'total_m': 77.02, 'eu_m': 10.94, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Benin', 'year': '2022', 'lead': 'FMO', 'sector': 'Energy', 'title': 'Second EDFI ElectriFI Country Window for Bénin(11thEDF)', 'total_m': 12.0, 'eu_m': 12.0, 'type': 'Equity/Technical Assistance'}, {'facility': 'AIP', 'country': 'Senegal', 'year': '2022', 'lead': 'AFD', 'sector': 'Social', 'title': 'Appui à la relance du secteur pharmaceutique sénégalais', 'total_m': 30.0, 'eu_m': 5.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AIP', 'country': 'Togo', 'year': '2022', 'lead': 'AFD', 'sector': 'Mixed', 'title': 'Projet Environnement Urbain de Lomé (PEUL) IV', 'total_m': 20.0, 'eu_m': 5.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Cameroon', 'year': '2022', 'lead': 'AFD', 'sector': 'Energy', 'title': 'Transition énergétique de la Sodécoton', 'total_m': 47.0, 'eu_m': 10.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Senegal', 'year': '2021', 'lead': 'AFD', 'sector': 'Energy', 'title': 'Energie – Electrification rurale – Accès à l’énergie par', 'total_m': 73.0, 'eu_m': 13.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Senegal', 'year': '2021', 'lead': 'EIB', 'sector': 'Water', 'title': 'Investment Grant for Senegal Eau Potable & COVID-19', 'total_m': 79.6, 'eu_m': 6.0, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Benin', 'year': '2021', 'lead': 'AFD', 'sector': 'Energy', 'title': 'Projet FORSUN de renforcement des réseaux de', 'total_m': 55.95, 'eu_m': 24.7, 'type': 'Investment Grant/Technical'}, {'facility': 'AfIF', 'country': 'Cameroon', 'year': '2021', 'lead': 'EIB', 'sector': 'Private Sector', 'title': 'Cameroon Team Europe COVID-19 Response Access to', 'total_m': 28.8, 'eu_m': 3.8, 'type': 'IRS/Technical Assistance'}]
+    BL_CC = {"Benin": "BJ", "Burkina Faso": "BF", "Ivory Coast": "CI", "Côte d'Ivoire": "CI", "Guinea-Bissau": "GW", "Mali": "ML", "Niger": "NE", "Senegal": "SN",
+             "Togo": "TG", "Cameroon": "CM", "Central African Republic": "CF", "Chad": "TD", "Congo": "CG", "Equatorial Guinea": "GQ", "Gabon": "GA"}
+    def _words(t):
+        t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode().lower()
+        return {w for w in re.findall(r"[a-z]{5,}", t) if w not in ("projet", "programme", "project", "support", "appui", "grant", "investment", "phase")}
+    _alloc_cc = {}
+    for al in allocations:
+        _alloc_cc.setdefault(al["investment_id"], set()).add(al["country"])
+    BLENDING_COFIN.clear()
+    for b in BLENDING:
+        cc = BL_CC.get(b["country"])
         if not cc:
             continue
-        nats = [p.strip() for p in re.split(r"[/,;]| ET | - ", plain(r.get("nationalite_de_l_attributaire")))]
-        ms = next((EU_NAT[p] for p in nats if p in EU_NAT), None)
-        if not ms:
-            continue
+        eu = (b["eu_m"] or 0) * 1e6
+        bw = _words(b["title"])
+        best, best_score = None, 0
+        for inv in investments:
+            if inv["institution_id"] != "eu-intpa" or cc not in _alloc_cc.get(inv["investment_id"], ()):
+                continue
+            ov = len(bw & _words(inv["title"]))
+            close = inv["amount_eur"] and abs(inv["amount_eur"] - eu) <= max(60000, 0.03 * eu)
+            score = ov + (2 if close else 0)
+            if (ov >= 2 and close) or ov >= 3:
+                if score > best_score:
+                    best, best_score = inv, score
+        tag = f"EU blending ({b['facility']}) with {b['lead']}: EU €{b['eu_m']:.2f}m in a €{b['total_m']:.1f}m project"
+        lead_id = {"AFD": "afd", "EIB": "eib", "KfW": "kfw-db", "FMO": "fmo", "EBRD": "ebrd", "DEG": "deg", "Proparco": "proparco", "BIO": "bio", "COFIDES": "cofides", "CDP": "cdp"}.get(b["lead"])
+        # each row is a statement by the Commission that the EU grant and its lead finance institution fund the same project:
+        # exported as it stands (title, country, amounts), independently of which deal record it was matched to
+        if lead_id:
+            BLENDING_COFIN.append({"title": b["title"], "country": cc, "year": b["year"], "facility": b["facility"], "lead": b["lead"], "lead_id": lead_id,
+                                   "sector": b["sector"], "eu_eur": round(eu), "total_eur": round((b["total_m"] or 0) * 1e6), "src": BLENDING_SRC})
+        if best:
+            best["tags"] = tag
+            best["note"] = (best["note"] + " " + tag + ".").strip()
+
+        else:
+            add("eu-blending", "eu-blending-list", re.sub(r"[^a-z0-9]+", "-", (b["title"] + " " + b["year"]).lower())[:60], BLENDING_SRC, b["title"],
+                client=f"Lead financier: {b['lead']}", instrument="Grant", instrument_detail=b["type"][:60], sector_broad=broad_sector(b["sector"] + " " + b["title"]),
+                sector_detail=b["sector"], status="Approved", date=b["year"], amount=eu, currency="EUR", shares={cc: None}, method="single_country",
+                basis="EU contribution (blending list)", note=f"From the Commission's list of approved blending operations; no matching record in its IATI data. {tag}.")
+            investments[-1]["tags"] = tag
+    for r in regional:  # contributions INTO the EUTF stay in the regional layer
+        if re.search(r"emergency trust fund|fonds fiduciaire d.urgence|\bEUTF\b", r["title"], re.I) and r["institution_id"] != "eu-eutf":
+            r["note"] = (r["note"] + " Contribution to the EU Emergency Trust Fund for Africa: its Franc Zone programmes are listed under EUTF, so do not add the two.").strip()
+
+    # ---- OECD Creditor Reporting System, 1999-2009: fills the years before the institutions published open data.
+    # Only institutions in the tracker's scope; only institution-years that no other source covers (no double counting);
+    # debt relief left out (cancelling old debts is not new money). The EIB keeps its own, more complete data.
+    OECD_AGENCY = [(r"European Development Fund|European Commission", "eu-intpa"), (r"French Development Agency", "afd"), (r"Proparco", "proparco"),
+                   (r"KfW", "kfw-db"), (r"Deutsche Investitions", "deg"), (r"Netherlands Development Finance|\bFMO\b", "fmo"),
+                   (r"Belgian Investment", "bio"), (r"Euler Hermes", "allianz-trade-de"), (r"Ducroire|Credendo", "credendo"),
+                   (r"Swedish Export Credits", "ekn"), (r"FinnFund", "finnfund"), (r"SwedFund", "swedfund"), (r"Investment Fund for Developing", "ifu"),
+                   (r"COFIDES", "cofides"), (r"Cassa Depositi", "cdp"), (r"SIMEST", "simest"), (r"SOFID", "sofid"),
+                   (r"Austrian Development Bank|Oesterreichische Entwicklungsbank", "oeeb"), (r"Kontrollbank", "oekb"), (r"Atradius", "atradius-dsb")]
+    OECD_ISO = {"BEN": "BJ", "BFA": "BF", "CIV": "CI", "GNB": "GW", "MLI": "ML", "NER": "NE", "SEN": "SN", "TGO": "TG",
+                "CMR": "CM", "CAF": "CF", "TCD": "TD", "COG": "CG", "GNQ": "GQ", "GAB": "GA"}
+    covered = {(inv["institution_id"], inv["year"]) for inv in investments if inv.get("year")}
+    oecd_n, oecd_skipped = 0, 0
+    for f in sorted(glob.glob(str(RAW / "oecd" / "crs_*.csv"))):
+        for k, r in enumerate(csv.DictReader(open(f, encoding="utf-8-sig"))):
+            agency = r.get("DONOR_AGENCY") or r.get("Donor agency") or ""
+            inst = next((iid for rx, iid in OECD_AGENCY if re.search(rx, agency)), None)
+            year = (r.get("TIME_PERIOD") or "")[:4]
+            cc = OECD_ISO.get(r.get("RECIPIENT", ""))
+            if not inst or not cc or not ("1999" <= year <= "2009") or r.get("FLOW_TYPE") != "C" or inst not in {row[0] for row in INST}:
+                continue
+            if str(r.get("SECTOR", "")).startswith("600"):
+                continue                                          # debt relief
+            if (inst, year) in covered:
+                oecd_skipped += 1
+                continue                                          # another source already covers this institution and year
+            try:
+                usd = float(r.get("OBS_VALUE") or 0) * 10 ** int(float(r.get("UNIT_MULT") or 0))
+            except ValueError:
+                continue
+            if usd <= 0:
+                continue
+            measure, ftype = str(r.get("MEASURE", "")), str(r.get("FINANCETYPE_CODE", ""))
+            instrument = "Equity" if ftype.startswith("5") else "Grant" if measure == "11" or ftype.startswith("1") else "Loan" if measure in ("13", "14") or ftype.startswith("4") else "Unknown"
+            detail = {"11": "Grant (ODA)", "13": "Concessional loan (ODA)", "14": "Non-concessional (other official flows)"}.get(measure, r.get("Measure", ""))
+            sector = r.get("Sector", "")
+            title = (r.get("PROJECT_TITLE") or r.get("SHORT_DESCRIPTION") or "").strip()
+            if not title or re.fullmatch(r"(?i)semi-aggregates?|aggregated activities|n/?a|-", title):
+                title = f"{detail} reported to the OECD in aggregate form ({sector or 'sector not specified'})"
+            md_id = (r.get("MD_ID") or "").strip()
+            oecd_url = (f"https://sdmx.oecd.org/dcd-public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.7/{r.get('DONOR', '')}.{r.get('RECIPIENT', '')}.....C.V.DD.{md_id}."
+                        f"?startPeriod={year}&endPeriod={year}&format=csvfilewithlabels") if md_id else \
+                       (f"https://sdmx.oecd.org/dcd-public/rest/data/OECD.DCD.FSD,DSD_CRS@DF_CRS,1.7/{r.get('DONOR', '')}.{r.get('RECIPIENT', '')}.{r.get('SECTOR', '')}.{r.get('MEASURE', '')}...C.V.DD.."
+                        f"?startPeriod={year}&endPeriod={year}&format=csvfilewithlabels")
+            add(inst, "oecd-crs", f"OECD-{r.get('OECD_ID') or r.get('DONOR_PROJECT_ID') or md_id}-{cc}-{year}-{pathlib.Path(f).stem}-{k}",
+                oecd_url,
+                title, desc=r.get("LONG_DESCRIPTION") or "", instrument=instrument, instrument_detail=detail,
+                sector_broad=broad_sector(sector), sector_detail=sector, date=f"{year}-07-01", amount=usd, currency="USD",
+                shares={cc: 100.0}, method="single_country", basis="commitment",
+                note=f"OECD Creditor Reporting System, reported by {agency} (OECD microdata ID {md_id or '-'}{', reported as semi-aggregates, not a single project' if re.search(r'(?i)semi-aggregate', r.get('SHORT_DESCRIPTION') or '') else ''}). The source link downloads that OECD row as a CSV file. Commitment in US dollars "
+                     f"converted at the ECB's rate. Used only for years no other source covers.")
+            oecd_n += 1
+    print(f"OECD 1999-2009: {oecd_n} commitments added; {oecd_skipped} left out because another source already covers that institution and year")
+
+    # ---- Deals that their institution discloses as covered by an EU EFSD+ guarantee (risk cover, not extra money: amounts unchanged)
+    BIO_EFSD = "https://www.bio-invest.be/en/news/boosting-impact-in-africa-how-efsd-guarantees-and-technical-assistance-help-bio-increase-impact-for-african-smes-in-agri-value-chains"
+    EFSD_COVERED = {
+        "bio:foodsco-s-a": ("EFSD+ guarantee via EDFI Management Company (window not stated: TGVC, MSME or RET)", BIO_EFSD),
+        "bio:biophyto": ("EFSD+ guarantee via EDFI Management Company (window not stated: TGVC, MSME or RET)", BIO_EFSD),
+    }
+    for inv in investments:
+        g = EFSD_COVERED.get(inv["investment_id"])
+        if g:
+            inv["efsd_guarantee"] = g[0]
+            inv["note"] = ((inv.get("note") or "") + f" Covered by an EU {g[0]}, as disclosed by BIO ({g[1]}); the EU covers part of the risk, "
+                           "and the amount is BIO's own investment, not additional EU money.").strip()
+    print(f"EFSD+ guarantee marked on {sum(1 for i in investments if i.get('efsd_guarantee'))} deals")
+
+    # ---- World Bank (IBRD/IDA): non-EU comparison layer
+    wb_file = RAW / "nonEU" / "worldbank.json"
+    if wb_file.exists():
+        seen_wb = set()
+        for r in json.load(open(wb_file, encoding="utf-8")):
+            if r.get("id") in seen_wb or r.get("cc") not in COUNTRIES:
+                continue
+            seen_wb.add(r["id"])
+            amt = float(re.sub(r"[^0-9.]", "", r.get("totalamt") or "") or 0) or None
+            date = (r.get("boardapprovaldate") or "")[:7]
+            sect = r.get("sector1") if isinstance(r.get("sector1"), str) else (r.get("sector1") or {}).get("Name", "")
+            if isinstance(sect, str) and sect.startswith("{"):
+                m = re.search(r"'Name': '([^']*)'", sect); sect = m.group(1) if m else ""
+            add("worldbank", "wb-api", r["id"], r.get("url") or f"https://projects.worldbank.org/en/projects-operations/project-detail/{r['id']}",
+                r.get("project_name") or r["id"], instrument="Loan", sector_broad=broad_sector(f"{sect} {r.get('project_name', '')}"),
+                sector_detail=sect, status=r.get("status") or "", date=date, amount=amt, currency="USD", shares={r["cc"]: None},
+                method="single_country", note="IBRD/IDA commitment in USD converted with ECB rates.")
+
+    # ---- AIIB: non-EU comparison layer
+    aiib_file = RAW / "nonEU" / "aiib.json"
+    if aiib_file.exists():
+        for r in json.load(open(aiib_file, encoding="utf-8")):
+            ccs = countries_in(r.get("economy", ""))
+            if not ccs:
+                continue
+            money = r.get("approved_funding") or r.get("committed_funding") or r.get("proposed_funding") or ""
+            m = re.search(r"(USD|EUR)\s*([\d.,]+)\s*(million|billion)", money, re.I)
+            amt = float(m.group(2).replace(",", "")) * (1e9 if m.group(3).lower() == "billion" else 1e6) if m else None
+            add("aiib", "aiib-web", r.get("path", r.get("name"))[-60:], "https://www.aiib.org" + r.get("path", ""), r.get("name", ""),
+                instrument="Loan", sector_broad=broad_sector(r.get("sector", "") + " " + r.get("name", "")), sector_detail=r.get("sector", ""),
+                status=r.get("status", ""), date=r.get("date") if (r.get("date") or "").isdigit() else "", amount=amt,
+                currency=(m.group(1).upper() if m else "USD"), shares={c: None for c in ccs},
+                method="single_country" if len(ccs) == 1 else "equal_split_estimate", note=f"AIIB status: {r.get('status', '')}.")
+
+    # ---- Separate the non-EU comparison layer from European data
+    NONEU = {i[0] for i in INST if i[3] == "Non-EU"}
+    comp_inv = {v["investment_id"]: v for v in investments if v["institution_id"] in NONEU}
+    # IFC Global Trade Finance Program records carry the worldwide programme limit, not a country amount: left out
+    comparators = [a for a in allocations if a["institution_id"] in NONEU
+                   and not (a["institution_id"] == "ifc" and comp_inv[a["investment_id"]]["title"].upper().startswith("GTFP"))]
+    investments[:] = [v for v in investments if v["institution_id"] not in NONEU]
+    allocations[:] = [a for a in allocations if a["institution_id"] not in NONEU]
+    with open(OUT / "comparators.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.writer(fh)
+        w.writerow(["institution_id", "country", "sector_broad", "amount_attributed_eur", "year", "instrument", "title", "source_url"])
+        for a in comparators:
+            v = comp_inv[a["investment_id"]]
+            w.writerow([a["institution_id"], a["country"], v["sector_broad"], a["amount_attributed_eur"], v["year"], v["instrument"], v["title"], v["source_url"]])
+
+    # ---------------------------------------------------------------- write tables
+    def write(name, rows, fields):
+        with open(OUT / f"{name}.csv", "w", newline="", encoding="utf-8") as fh:
+            w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+            w.writeheader()
+            w.writerows(rows)
+
+    inst_rows = [dict(zip(INST_FIELDS, x)) for x in INST]
+    write("institutions", inst_rows, INST_FIELDS)
+    write("investments", investments, list(investments[0].keys()))
+    write("investment_countries", allocations, list(allocations[0].keys()))
+    write("countries", [{"iso2": k, "iso3": v[0], "name": v[1], "lat": v[2], "lon": v[3], "union": UNION[k]} for k, v in COUNTRIES.items()],
+          ["iso2", "iso3", "name", "lat", "lon", "union"])
+    counts = {}
+    for inv in investments:
+        counts[inv["source_id"]] = counts.get(inv["source_id"], 0) + 1
+
+    # ---------------------------------------------------------------- programmes (curated, sourced)
+    # Team Europe Initiatives, Global Gateway flagships, EU country envelopes and national programmes that
+    # publish no deal-level data. Participants are institution ids or ISO codes of member states ("EU" = European Commission).
+    PARTICIPANT_PLACES = {
+        "EU": ("European Commission", 50.843, 4.382), "EIB": ("European Investment Bank", 49.627, 6.155),
+        "AT": ("Austria", 48.208, 16.374), "BE": ("Belgium", 50.850, 4.352), "CZ": ("Czechia", 50.076, 14.438),
+        "DE": ("Germany", 52.520, 13.405), "DK": ("Denmark", 55.676, 12.568), "ES": ("Spain", 40.417, -3.704),
+        "FI": ("Finland", 60.170, 24.938), "FR": ("France", 48.857, 2.352), "GR": ("Greece", 37.984, 23.728),
+        "HU": ("Hungary", 47.498, 19.040), "IE": ("Ireland", 53.350, -6.260), "IT": ("Italy", 41.903, 12.496),
+        "LU": ("Luxembourg", 49.611, 6.130), "MT": ("Malta", 35.899, 14.514), "NL": ("Netherlands", 52.370, 4.895),
+        "PL": ("Poland", 52.230, 21.012), "PT": ("Portugal", 38.722, -9.139), "RO": ("Romania", 44.427, 26.103),
+        "SE": ("Sweden", 59.329, 18.069),
+    }
+    for _i in INST:  # institutions can also be programme participants (e.g. Bpifrance, AFD)
+        PARTICIPANT_PLACES.setdefault(_i[0], (_i[1], _i[6], _i[7]))
+    TE_COUNTRY = {  # Team Europe members per country, exactly as named on the European Commission's public country pages
+        "CI": "EU EIB BE FI FR DE IT ES NL", "SN": "EU EIB",  # Senegal page: "the EU, the EIB, and 16 EU Member States" (not named)
+        "BJ": "EU EIB BE FR DE LU NL", "BF": "EU EIB BE NL DE IT", "ML": "EU DE BE ES IT NL",
+        "NE": "EU FR DE BE ES IT LU NL", "TG": "EU FR DE", "GW": "EU EIB FR PT ES",
+        "CM": "EU EIB BE FR DE IT ES", "CF": "EU BE ES FR DE", "TD": "EU EIB FR DE IT NL ES", "CG": "EU FR DE", "GA": "EU FR"}
+    EC = "https://international-partnerships.ec.europa.eu/countries/"
+    TRACKER_FR = "https://capacity4dev.europa.eu/resources/team-europe-tracker/team-europe-actors/france/tei_en"
+    TRACKER_EU = "https://capacity4dev.europa.eu/resources/team-europe-tracker/team-europe-actors/eu/tei_en"
+    GG_INFO = ("https://international-partnerships.ec.europa.eu/document/download/ed505ccf-18ef-4fe9-816b-587d28f10633_en"
+               "?filename=infographics-global-gateway-flagship-projects-2023-2024-eu-africa_en.pdf")
+    GG_LIST = "https://www.eacea.ec.europa.eu/document/download/cd93ca39-db48-4334-aebe-8bbe2b82a8df_en?filename=country_regional+GG+flagships.pdf"
+    CORR = "https://international-partnerships.ec.europa.eu/policies/global-gateway/transport/eu-africa-strategic-corridors_en"
+    MEMBERS_NOTE = "Participants shown are the Team Europe members the Commission names for the country; membership per initiative is published only behind the Capacity4dev login."
+    SN_NOTE = "The Commission's Senegal page says Team Europe brings together the EU, the EIB and 16 EU member states, without naming them; only the EU and EIB are shown."
+    C4D_NOTE = " Official initiative name as listed in the EU's Team Europe tracker on Capacity4dev, which requires a login; the linked public page describes the country's Team Europe work."
+    MIP = "https://international-partnerships.ec.europa.eu/document/download/b6668f96-ddc3-4750-ab55-9dead1c7e7aa_en?filename=mip-2021-c2021-9242-niger-annex_fr.pdf"
+    TEI, GG, ENV, PART, NAT = "Team Europe Initiative", "Global Gateway flagship", "EU country envelope", "Energy transition partnership", "National programme"
+    EFSD = "EU guarantee (EFSD+)"
+    EFSD_NOTE = ("An EU budget guarantee that covers part of the risk of investments made by European DFIs; it is not money paid out and is never added to totals, "
+                 "since the investments it covers are already counted under the DFIs that make them. The programme covers several regions and does not publish "
+                 "a Franc Zone share; the countries shown are the eligible Franc Zone countries.")
+    AITF_KIND = "EU-Africa Infrastructure Trust Fund"
+    def P(pid, name, kind, countries, participants, desc, source, amount=None, period="", note=""):
+        return {"programme_id": pid, "name": name, "kind": kind, "countries": countries.split(),
+                "participants": participants.split(), "amount_eur": amount, "period": period,
+                "description": desc, "source_url": source, "note": note}
+    PROGRAMMES = [
+        # Country Team Europe Initiatives
+        P("tei-ci-cocoa", "Côte d'Ivoire – Sustainable cocoa", TEI, "CI", TE_COUNTRY["CI"], "Living incomes for farmers, deforestation, child labour and compliance with EU rules in the cocoa value chain.", "https://www.eeas.europa.eu/node/447556_en", note=MEMBERS_NOTE + " The EEAS page refuses automated link checks; open it in a browser."),
+        P("tei-ci-lowcarbon", "Côte d'Ivoire – Low-carbon transition", TEI, "CI", TE_COUNTRY["CI"], "Renewable power (Boundiali and Sérébou solar plants), the 400 kV eastern backbone line, clean cooking, energy efficiency and cleaner transport.", EC + "cote-divoire_en", note=MEMBERS_NOTE),
+        P("tei-ci-peace", "Côte d'Ivoire – Peace, stability and social cohesion", TEI, "CI", TE_COUNTRY["CI"], "Keeping Côte d'Ivoire a pole of stability in West Africa, especially in the northern border regions.", EC + "cote-divoire_en", note=MEMBERS_NOTE),
+        P("tei-sn-green", "Senegal – Green economy", TEI, "SN", TE_COUNTRY["SN"], "Green agriculture and sustainable, digital cities.", EC + "senegal_en", note=SN_NOTE),
+        P("tei-bj-port", "Benin – Investing for a sustainable port", TEI, "BJ", TE_COUNTRY["BJ"], "Port of Cotonou, coastline and the sustainable port economy.", EC + "benin_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-bj-energy", "Benin – Investing in green energy", TEI, "BJ", "EU FR DE", "Renewables, energy efficiency, access to energy and regional cooperation through the West African Power Pool.", EC + "benin_en"),
+        P("tei-bj-jobs", "Benin – Sustainable growth and jobs", TEI, "BJ", "EU BE FR DE NL", "Vocational training, private-sector support in agriculture and digital, and digitisation of public services.", EC + "benin_en"),
+        P("tei-bf-greendeal", "Burkina Faso – Green Deal for youth", TEI, "BF", TE_COUNTRY["BF"], "Agri-food value chains, rural electrification, digital skills and secondary cities on the Abidjan–Ouagadougou corridor.", EC + "burkina-faso_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-bf-stability", "Burkina Faso – Inclusion for stability", TEI, "BF", TE_COUNTRY["BF"], "Basic services, social protection and support to displaced people and host communities.", EC + "burkina-faso_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-ml-climate", "Mali – Environment and climate change", TEI, "ML", TE_COUNTRY["ML"], "Natural resource management, climate-resilient agriculture, hydropower and off-grid electrification, the Great Green Wall.", EC + "mali_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-ml-youth", "Mali – Youth", TEI, "ML", TE_COUNTRY["ML"], "Skills, jobs and entrepreneurship for young people and women.", EC + "mali_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-ne-futures", "Niger – #NigerGenerationsFutures", TEI, "NE", TE_COUNTRY["NE"], "Education, vocational training and prospects for young people.", MIP, note=MEMBERS_NOTE),
+        P("tei-ne-governance", "Niger – Governance, peace and rights", TEI, "NE", TE_COUNTRY["NE"], "Governance, security and human rights.", MIP, note=MEMBERS_NOTE),
+        P("tei-tg-decentral", "Togo – Decentralisation and local governance", TEI, "TG", TE_COUNTRY["TG"], "Local authorities, civil society and governance processes.", EC + "togo_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-tg-agri", "Togo – Sustainable agribusiness", TEI, "TG", TE_COUNTRY["TG"], "Pineapple, cashew and soya value chains, smallholder productivity and women's entrepreneurship.", EC + "togo_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-tg-energy", "Togo – Sustainable energy and digitalisation", TEI, "TG", TE_COUNTRY["TG"], "Renewable electricity distribution for over a million people and digital entrepreneurship.", EC + "togo_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-gw-education", "Guinea-Bissau – Education and training for an inclusive, green transition", TEI, "GW", "EU PT", "Reform of primary and higher education, teacher and student mobility, scientific research.", EC + "guinea-bissau_en"),
+        # CEMAC country Team Europe Initiatives
+        P("tei-cm-north", "Cameroon – Green Deal and resilience in North Cameroon", TEI, "CM", TE_COUNTRY["CM"], "Agri-food systems, rural livelihoods, natural resources, local governance and stability in Cameroon's three northern regions.", EC + "cameroon_en", note=MEMBERS_NOTE + C4D_NOTE),
+        P("tei-cf-court", "Central African Republic – Special Criminal Court", TEI, "CF", "EU BE ES FR DE", "Support for the court trying serious international crimes, with resources and expertise for its independent operation.", EC + "central-african-republic_en"),
+        P("tei-cg-forests", "Republic of the Congo – Congo Basin forests and sustainable development", TEI, "CG", "EU FR DE", "Preserving the Congo Basin's forests and moving the economy away from oil towards a green, diversified path.", EC + "congo_en", note="Name describes the initiative as presented by the Commission."),
+        # Regional Team Europe Initiatives covering WAEMU countries
+        P("tei-atlantic", "Migration – Atlantic and Western Mediterranean routes", TEI, "SN BF CI ML NE", "EU BE CZ DK FR DE IT NL ES", "Regional migration and mobility initiative; also covers Algeria, Mauritania, Morocco, The Gambia, Ghana, Guinea and Nigeria.", "https://enlargement.ec.europa.eu/news/eu-working-together-african-partners-migration-launch-team-europe-initiatives-2022-12-12_en", amount=908e6, period="2022–", note="€908m mobilised at launch across all 12 partner countries, not only WAEMU."),
+        P("tei-centralmed", "Migration – Central Mediterranean route", TEI, "BF NE CI", "EU AT BE DE CZ DK FR IT MT NL ES", "Regional migration initiative; also covers Chad, Egypt, Libya, Ethiopia, Eritrea, Somalia, Sudan, Tunisia, Guinea and Nigeria.", "https://enlargement.ec.europa.eu/news/eu-working-together-african-partners-migration-launch-team-europe-initiatives-2022-12-12_en", period="2022–"),
+        P("tei-iyba", "Investing in Young Businesses in Africa (IYBA)", TEI, "BJ SN TG BF ML NE", "EU", "Finance and technical support for start-ups and small businesses; Benin was the pilot country (launched in Cotonou, March 2024).", "https://international-partnerships.ec.europa.eu/policies/global-gateway/investing-young-businesses-africa_en", period="2021–", note="Country list per the Commission; member-state participants are not verified, so only the EU is shown."),
+        P("tei-opvet", "Opportunity-driven skills and vocational training in Africa (OP-VET)", TEI, "BJ BF ML NE TG CI GW SN TD", "EU", "Aligning vocational training with jobs created by public and private investment.", "https://capacity4dev.europa.eu/countries/nigeria/projects_en", period="2024–", note="The only source found is a Capacity4dev page that requires a login."),
+        P("tei-mav", "Manufacturing and access to vaccines, medicines and health technologies (MAV+)", TEI, "SN", "EU", "Continental initiative; in Senegal it backs the MADIBA vaccine plant at Institut Pasteur de Dakar and the national pharmaceutical plan.", EC + "senegal_en", note="Member-state participants are not verified, so only the EU is shown."),
+        P("tei-water", "Transboundary water management in Africa", TEI, "SN ML NE BJ BF CI TG CM TD", "EU", "Senegal, Gambia, Niger and Volta basins among those targeted.", "https://sdgs.un.org/partnerships/team-europe-initiative-transboundary-water-management-africa", period="2022–"),
+        # Global Gateway flagships
+        P("gg-cm-nachtigal", "Nachtigal hydropower (420 MW) and Cameroon–Chad interconnection", GG, "CM TD", "EU EIB", "Exporting electricity from the Nachtigal plant to Chad through a new interconnection; support also for the 500 MW Kikot dam.", EC + "cameroon_en"),
+        P("gg-cm-logone", "Logone River bridge (Cameroon–Chad)", GG, "CM TD", "EU", "Bridge linking Cameroon and Chad on the Douala–N'Djamena corridor.", EC + "cameroon_en"),
+        P("gg-cm-transcam", "TRANSCAM 2 railway rehabilitation (Belabo–Ngaoundéré)", GG, "CM", "EU EIB afd", "Railway on the Douala–N'Djamena corridor, with planned extensions to Chad; €243m blended scheme including €23.6m of EU grant.", "https://international-partnerships.ec.europa.eu/system/files/2023-10/GG_Factsheet_Africa_Strategic%20Corridors.pdf", amount=243e6, note="Total blended financing, not EU money alone."),
+        P("gg-td-road", "Chad–Cameroon road corridor rehabilitation", GG, "TD", "EU EIB", "229 km road on the corridor giving Chad access to the port of Douala.", "https://www.eib.org/en/press/all/2023-154-global-gateway-l-equipe-europe-finance-a-hauteur-de-176-2meur-le-projet-de-corridor-routier-entre-le-tchad-et-le-cameroun", amount=176.2e6, period="2023"),
+        P("gg-corr-libreville-ndjamena", "Strategic corridor Libreville/Kribi/Douala–N'Djamena", GG, "GA GQ CM TD", "EU EIB afd", "Central African transport corridor; also covers São Tomé and Príncipe.", CORR),
+        P("gg-corr-douala-kampala", "Strategic corridor Douala/Kribi–Kampala", GG, "CM CF", "EU", "Corridor linking Cameroon's ports to the Central African Republic, DR Congo and Uganda.", CORR),
+        P("gg-ga-transgabonais", "Transgabonais railway rehabilitation", GG, "GA", "EU", "Connecting production areas with Libreville's economic zones and sawmills.", EC + "gabon_en", amount=30e6),
+        P("gg-cf-backbone", "Central Africa Backbone fibre network (CAR)", GG, "CF", "EU", "Extension of the fibre-optic network.", EC + "central-african-republic_en"),
+        P("gg-cg-forest", "EU–Republic of the Congo Forest Partnership", GG, "CG", "EU", "Partnership on forest protection and the forest economy (memorandum signed 2022).", EC + "congo_en", period="2022–"),
+        P("gg-ga-forest", "EU–Gabon Forest Partnership", GG, "GA", "EU", "Biodiversity protection with benefits for local populations, protected areas and certified forest concessions.", EC + "gabon_en"),
+        P("gg-sn-hann", "Hann Bay depollution, Dakar", GG, "SN", "EU", "Cleaning up Dakar's Hann Bay and its industrial and household wastewater.", EC + "senegal_en"),
+        P("gg-sn-brt", "Dakar Bus Rapid Transit and bus network", GG, "SN", "EU EIB", "Construction of the BRT line and restructuring of Dakar's public bus network.", GG_INFO),
+        P("gg-sn-ziguinchor", "Port of Ziguinchor upgrade (Casamance)", GG, "SN", "EU", "Upgrade and operation of the port of Ziguinchor.", GG_INFO),
+        P("gg-sn-river", "Senegal River Valley development", GG, "SN", "EU", "Resilience and development in the Senegal River Valley, with irrigation (PARIIS) and rural development (PADAER II).", GG_INFO),
+        P("gg-sn-medusa", "Medusa subsea cable extension to Dakar", GG, "SN", "EU EIB", "Extension of the Medusa Mediterranean cable to West Africa, first landing envisaged in Dakar.", GG_LIST, note="Envisaged; not yet built."),
+        P("gg-bj-wapp", "WAPP solar plant and mini-grids, Benin", GG, "BJ", "EU", "Large-scale solar power plant upgrade and photovoltaic mini-grids with the West African Power Pool.", GG_INFO),
+        P("gg-bj-roads", "Benin roads on strategic corridors", GG, "BJ", "EU", "Includes the 210 km Djougou–Pehunco–Kérou and 152 km Allada–Dassa roads.", EC + "benin_en"),
+        P("gg-bj-cotonou-ww", "Wastewater treatment, west Cotonou", GG, "BJ", "EU", "Sanitation systems and wastewater treatment in the west of Cotonou.", GG_INFO),
+        P("gg-bj-tvet", "Technical and vocational schools, Benin", GG, "BJ", "EU EIB", "Renovation and construction of professional and technical schools.", GG_INFO),
+        P("gg-ci-solar", "Boundiali and Sérébou solar plants", GG, "CI", "EU", "37.5 MWp Boundiali plant (inaugurated April 2024) and 33 MWp Sérébou plant with 14 MW battery storage.", EC + "cote-divoire_en", note="Other financing partners are not listed here; see the source."),
+        P("gg-ci-backbone", "400 kV eastern backbone transmission line", GG, "CI", "EU", "Line from north of Abidjan to Ferkessédougou at the Mali and Burkina Faso borders.", EC + "cote-divoire_en"),
+        P("gg-ci-300m", "Team Europe €300m package, Côte d'Ivoire (2025)", GG, "CI", "EU EIB", "Climate action, sustainable cocoa and forest restoration; includes a €50m EIB loan to raise Côte d'Ivoire's stake in ATIDI.", "https://www.eib.org/fr/press/all/2025-012-global-gateway-l-equipe-europe-renforce-a-hauteur-de-300-millions-d-euros-son-soutien-a-des-investissements-strategiques-et-durables-en-cote-d-ivoire", amount=300e6, period="2025"),
+        P("gg-tg-coast", "Coastal protection, Togo", GG, "TG", "EU", "Nature-based coastal protection through dune restoration.", GG_LIST),
+        P("gg-dorsale", "North Core (Dorsale Nord) 330 kV interconnector", GG, "NE BJ BF", "EU", "Regional power line Nigeria–Niger–Benin–Burkina Faso.", GG_LIST),
+        P("gg-naturafrica", "NaturAfrica – West Africa landscapes", GG, "BF BJ", "EU", "Transboundary conservation landscapes, including the Sudano-Sahelian savannahs.", GG_LIST),
+        P("gg-corr-abj-lagos", "Strategic corridor Abidjan–Lagos", GG, "CI TG BJ", "EU EIB", "Transport and trade corridor also crossing Ghana and Nigeria.", CORR),
+        P("gg-corr-abj-ouaga", "Strategic corridor Abidjan–Ouagadougou", GG, "CI BF", "EU EIB", "Transport and trade corridor.", CORR),
+        P("gg-corr-dakar-abj", "Strategic corridor Praia/Dakar–Abidjan", GG, "SN GW CI", "EU EIB", "Coastal corridor also crossing Cabo Verde, The Gambia, Guinea, Sierra Leone and Liberia.", CORR),
+        P("gg-corr-cot-niamey", "Strategic corridor Cotonou–Niamey", GG, "BJ NE", "EU", "Transport and trade corridor.", CORR),
+        P("gg-eib-ppf", "EU-Africa Global Gateway Infrastructure Project Delivery Facility", GG, "SN BJ CI", "EIB EU", "Project preparation support so infrastructure becomes ready for EIB financing.", "https://www.eib.org/en/products/mandates-partnerships/eu-africa-global-gateway-infrastructure-facility/index"),
+        # Energy transition partnership
+        P("jetp-sn", "Senegal Just Energy Transition Partnership (JETP)", PART, "SN", "EU FR DE", "Investment and reforms to raise renewables in Senegal's power mix; Canada and the United Kingdom are also partners.", EC + "senegal_en", amount=2.5e9, period="2023–", note="€2.5bn is the total from all international partners, not only European ones."),
+        # EU country envelopes (NDICI-Global Europe grants)
+        P("env-ci", "EU bilateral envelope – Côte d'Ivoire", ENV, "CI", "EU", "NDICI-Global Europe national allocation, complemented by regional programmes, blending and guarantees.", EC + "cote-divoire_en", amount=381e6, period="2021–2027"),
+        P("env-sn", "EU bilateral envelope – Senegal", ENV, "SN", "EU", "NDICI-Global Europe grant funding for the bilateral partnership.", EC + "senegal_en", amount=337e6, period="2021–2027"),
+        P("env-bj", "EU bilateral envelope – Benin", ENV, "BJ", "EU", "NDICI-Global Europe national programme: €255m for 2021–2024 and €172m for 2025–2027.", EC + "benin_en", amount=427e6, period="2021–2027"),
+        P("env-bf", "EU bilateral envelope – Burkina Faso", ENV, "BF", "EU", "Grant funding around inclusive human development and a green, resilient economy.", EC + "burkina-faso_en", amount=283e6, period="2021–2024"),
+        P("env-ml", "EU bilateral envelope – Mali", ENV, "ML", "EU", "Grant funding around green growth and youth; from 2025 Mali draws on funds for central Sahel countries in complex settings.", EC + "mali_en", amount=151e6, period="2021–2024"),
+        P("env-ne", "EU bilateral envelope – Niger", ENV, "NE", "EU", "Governance, education and vocational training, growth and the green economy.", EC + "niger_en", amount=382.34e6, period="2021–2024"),
+        P("env-tg", "EU bilateral envelope – Togo", ENV, "TG", "EU", "Agribusiness, energy, digital and governance.", EC + "togo_en", amount=201e6, period="2021–2027"),
+        P("env-cm", "EU bilateral envelope – Cameroon", ENV, "CM", "EU", "NDICI-Global Europe grant funding for the partnership.", EC + "cameroon_en", amount=244e6, period="2021–2027"),
+        P("env-cf", "EU bilateral envelope – Central African Republic", ENV, "CF", "EU", "Peace and security, education and health, agriculture and governance.", EC + "central-african-republic_en", amount=204e6, period="2021–2024"),
+        P("env-td", "EU bilateral envelope – Chad", ENV, "TD", "EU", "Corridor investments, rural electrification, value chains and vocational training.", EC + "chad_en", amount=280e6, period="2021–2024"),
+        P("env-cg", "EU bilateral envelope – Republic of the Congo", ENV, "CG", "EU", "Green, digital and diversified economy.", EC + "congo_en", amount=110e6, period="2021–2027"),
+        P("env-ga", "EU bilateral envelope – Gabon", ENV, "GA", "EU", "Green transition, sustainable growth and governance.", EC + "gabon_en", amount=11e6, period="2021–2027", note="Amount as stated on the Commission's Gabon page."),
+        P("env-gw", "EU bilateral envelope – Guinea-Bissau", ENV, "GW", "EU", "Health, education and training, economic diversification and governance.", EC + "guinea-bissau_en", amount=155e6, period="2021–2027"),
+        # National programmes without deal-level disclosure
+        P("nat-choose-africa-2", "Choose Africa 2 (AFD Group and Bpifrance)", NAT, "BJ CI SN TG", "afd proparco bpifrance", "Financing and support for African start-ups and small businesses, plus help for states to build public banks for entrepreneurs.", "https://www.afd.fr/fr/actualites/choose-africa-2-le-soutien-lentrepreneuriat-africain-monte-en-regime", period="2023–2027"),
+        P("nat-choose-africa-2-ci", "Choose Africa 2 – Côte d'Ivoire SME financing", NAT, "CI", "afd bpifrance", "XOF 52bn (€80m) loan for credit lines and the SME guarantee fund (SGPME), via Côte d'Ivoire PME.", "https://www.afd.fr/fr/actualites/communique-de-presse/choose-africa-2-un-premier-financement-en-cote-divoire-pour-renforcer-lacces-au-credit-de-plusieurs-milliers-de-tpme-en-particulier-de-lentrepreneuriat-feminin", amount=80e6, period="2024"),
+        P("nat-bpifrance-ae", "Bpifrance Assurance Export – export credit and investment insurance", NAT, "CI SN", "bpifrance-ae", "Export credit insurance, guarantees and foreign investment insurance for French companies on behalf of the French state; deals are not published individually.", "https://www.bpifrance.fr/nos-actualites/bpifrance-en-afrique-25-ans-dengagement-pour-des-partenariats-economiques-durables-et-une-co-industrialisation-ambitieuse", note="Countries shown are those Bpifrance names as its West African hubs; coverage extends further."),
+        P("nat-pl-fwe", "Government programme 'Financial Support for Exports' (BGK and KUKE)", NAT, "CI SN", "bgk kuke", "Polish state programme financing and insuring export contracts on higher-risk markets; BGK names Côte d'Ivoire and Senegal among its African markets.", "https://polskieradio24.pl/artykul/3177646,polscy-przedsiebiorcy-podbijaja-swiatowe-rynki-bgk-umozliwia-im-bezpieczny-start-za-granica", note="Deal-level amounts are not published."),
+        P("nat-bgk-africa-limit", "BGK Africa export financing limit to 2030", NAT, "CI", "bgk kuke", "Credit, guarantee and letter-of-credit limit of PLN 4bn (about USD 1.1bn) for Polish firms exporting to and investing in seven African countries, including Côte d'Ivoire.", "https://www.wnp.pl/rynki/bgk-przeznaczy-miliardy-zlotych-na-wsparcie-polskich-firm-w-afryce,999155.html", period="to 2030", note="The limit covers seven countries (also Angola, Morocco, South Africa, Tanzania, Kenya, Rwanda), so no WAEMU amount is shown."),
+        P("nat-cwa", "G20 Compact with Africa (initiated by Germany)", NAT, "BJ BF CI SN TG", "DE kfw-db deg", "G20 initiative launched under Germany's 2017 presidency to coordinate reforms and attract private investment; Germany backs it with KfW and DEG instruments.", "https://www.compactwithafrica.org/en/programs/g20-compact-with-africa", period="2017–"),
+        P("nat-africaconnect", "AfricaConnect (DEG, BMZ Development Investment Fund)", NAT, "BJ BF CI SN TG", "deg", "Loans of €0.75–4m with risk sharing for European companies investing in Africa, focused on Compact with Africa countries.", "https://www.bmz.de/resource/blob/39670/factsheet-africaconnect-en.pdf", period="2019–"),
+        P("nat-mattei", "Italy's Mattei Plan", NAT, "CI BJ TG CG GA", "IT cdp simest sace", "Italy's Africa strategy, delivered through CDP (a €500m Africa facility), SIMEST (€200m 'Misura Africa') and SACE guarantees.", "https://www.ilviaggiomagazine.it/piano-mattei-sogno-o-realta-il-viceministro-cirielli-tracciata-la-strada-ora-velocizziamo-i-progetti/", period="2024–", note="Côte d'Ivoire and the Republic of the Congo are original priority countries; Gabon joined in 2026; Benin and Togo have documented SACE operations."),
+        P("nat-cesce-ci", "CESCE cover ceiling for the Ivorian public sector", NAT, "CI", "cesce", "Spanish state risk committee ceiling for new medium- and long-term operations of Spanish firms with Ivorian public buyers.", "https://www.monedaunica.net/2018/06/cesce-amplia-la-cobertura-en-costa-de-marfil-y-turkmenistan/", amount=100e6, period="2018–", note="A cover limit, not money spent."),
+        P("nat-finexpo", "Belgian Finexpo mixed credits (with Credendo)", NAT, "CI", "credendo BE", "Belgian state-supported mixed credits for projects with Belgian suppliers.", "https://credendo.com/sites/default/files/media/files/2021-03/annualreports2017.pdf"),
+        P("nat-c2d", "Debt-for-development swaps (C2D) with Côte d'Ivoire", NAT, "CI", "afd ES", "Côte d'Ivoire's debt payments to France and Spain are returned as financing for poverty-reduction projects.", "https://www.cesce.es/documents/20122/0/INFORME+COSTA+DE+MARFIL+-+22+septiembre+2021_compressed.pdf/da7a101b-6d0e-f02a-dbd8-073b8d128721?t=1633361771235"),
+        P("nat-bpifrance-ebid", "Bpifrance and EBID export finance cooperation", NAT, "BJ BF CI GW ML NE SN TG", "bpifrance bpifrance-ae", "Joint identification and financing of public and private buyers of French exports, backed by state export guarantees.", "https://presse.bpifrance.fr/bpifrance-et-la-bidc-banque-dinvestissement-et-de-developpement-de-la-cedeao-renforcent-leur-cooperation-en-faveur-du-developpement-des-exportations-francaises-en-afrique/", period="2024–"),
+        P("nat-sofid", "SOFID investments in Portuguese-speaking Africa", NAT, "GW", "sofid", "Portugal's DFI focuses on Portuguese-speaking countries and lists Guinea-Bissau among countries with approved projects.", "https://pipelineroad.com/directory/sofid", note="Individual deals are not published."),
+        P("nat-lusophone-compact", "Lusophone Compact: Portuguese state guarantee for AfDB private-sector projects", NAT, "GW GQ", "PT",
+          "Portugal guarantees up to €400m of African Development Bank non-sovereign operations in the six Portuguese-speaking African countries, including Guinea-Bissau and Equatorial Guinea.",
+          "https://clubofmozambique.com/news/afdb-and-portugal-sign-eur-400-million-guarantee-agreement-to-underpin-lusophone-compact/",
+          amount=400e6, period="2022–", note="A guarantee cap for six countries (four outside the Franc Zone), not money spent; the guarantor is the Portuguese government."),
+        # EU budget guarantees under the European Fund for Sustainable Development Plus (EFSD+): risk cover for European DFIs' investments
+        P("efsd-edfi-ret", "EDFI Renewable Energy Transition (RET)", EFSD, "BJ BF CI GW ML NE SN TG CM CF TD CG GQ GA", "EU edfi-mc fmo bio",
+          "EFSD+ guarantee managed by EDFI Management Company covering European DFIs' loans and equity in renewable generation (on- and off-grid), transmission and distribution, storage, green hydrogen and the wider energy transition, in sub-Saharan Africa (target 62% of the programme), Latin America and the Caribbean, and Asia-Pacific; signed in October 2025, open for investments until November 2027, with technical assistance of up to €16m.",
+          "https://international-partnerships.ec.europa.eu/funding-and-technical-assistance/funding-instruments/european-fund-sustainable-development-plus/edfi-renewable-energy-transition-ret_en", amount=332e6, period="2025–2027", note=EFSD_NOTE),
+        P("efsd-edfi-msme", "EDFI MSME Platform and MSME Platform Plus", EFSD, "BJ BF CI GW ML NE SN TG CM CF TD CG GQ GA", "EU edfi-mc bio",
+          "EFSD+ guarantees managed by EDFI Management Company enhancing European DFIs' lending to local financial institutions that finance micro, small and medium-sized enterprises, focusing on businesses run by women, young people and migrants in least developed, low-income and fragile countries of sub-Saharan Africa and the Eastern Neighbourhood. The first agreement (€80m, July 2022) was the first joint guarantee under EFSD+; open for investments until June 2027, with technical assistance of up to €11m.",
+          "https://international-partnerships.ec.europa.eu/funding-and-technical-assistance/funding-instruments/european-fund-sustainable-development-plus/edfi-mc-msme-platform-plus_en", amount=335e6, period="2022–2027", note=EFSD_NOTE),
+        P("efsd-edfi-tgvc", "EDFI Transforming Global Value Chains (TGVC)", EFSD, "BJ BF CI GW ML NE SN TG CM CF TD CG GQ GA", "EU edfi-mc bio",
+          "EFSD+ guarantee managed by EDFI Management Company for European DFIs' investments in local value chains (agribusiness, health, manufacturing, processing, digital, logistics, textiles); signed at the Global Gateway Forum in October 2025. Its first guarantee covered up to 70% of a BIO loan in Kenya.",
+          "https://enlargement.ec.europa.eu/news/global-gateway-forum-eu-and-edfi-sign-three-guarantee-agreements-mobilise-private-investments-2025-10-10_en", amount=194e6, period="2025–", note=EFSD_NOTE),
+        P("efsd-afd-acceleret", "Accelerate Energy Transition (AccelerET)", EFSD, "BJ BF CI GW ML NE SN TG CM CF TD CG GQ GA", "EU afd",
+          "EFSD+ guarantee implemented by AFD de-risking its investments in energy utilities and independent power producers (generation, transmission and distribution, storage, energy efficiency) in sub-Saharan Africa and Asia-Pacific; open for investments until March 2028, with technical assistance of up to €8m.",
+          "https://international-partnerships.ec.europa.eu/funding-and-technical-assistance/funding-instruments/european-fund-sustainable-development-plus/accelerate-energy-transition-acceleret_en", amount=164e6, period="–2028", note=EFSD_NOTE),
+        P("nat-bpifrance-acc", "Bpifrance Africa Accelerator", NAT, "SN CI", "bpifrance", "Support programme for French SMEs expanding in Africa, including business missions to Dakar.", "https://presse.bpifrance.fr/bpifrance-accompagne-la-deuxieme-promotion-de-laccelerateur-afrique-a-dakar-pour-prospecter-le-marche-senegalais/?lang=fra", note="Business support, not a financing commitment."),
+    ]
+    manual_prog = OUT / "programmes_manual.csv"
+    if manual_prog.exists():  # extra programmes you add by hand: same columns, lists separated by spaces
+        for _j, r in enumerate(csv.DictReader(open(manual_prog, encoding="utf-8-sig"))):
+            r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
+            if r.get("programme_id") and r.get("name") and r.get("kind") and r["kind"] not in (TEI, GG, ENV, PART, NAT, AITF_KIND):
+                rejected.append({"file": "programmes_manual.csv", "row": _j + 2, "title": r["name"],
+                                 "problems": f"kind '{r['kind']}' unknown; shown as 'National programme'"})
+                r["kind"] = NAT
+            if r.get("programme_id") and r.get("name"):
+                PROGRAMMES.append(P(r["programme_id"], r["name"], r.get("kind") or NAT, r.get("countries", ""), r.get("participants", "EU"),
+                                    r.get("description", ""), r.get("source_url", ""), float(r["amount_eur"]) if (r.get("amount_eur") or "").replace(".", "", 1).isdigit() else None,
+                                    r.get("period", ""), r.get("note", "")))
+    # EU-Africa Infrastructure Trust Fund grants, shown as programmes right after the Team Europe Initiatives
+    LEAD_PART = {"AFD": "afd", "EIB": "EIB", "KfW": "kfw-db", "CDP": "cdp"}
+    _AITF_SECT = {}
+    for r, shares, detail in AITF_FZ:
+        parts = "eu-aitf" + (" " + LEAD_PART[r["lead"]] if r["lead"] in LEAD_PART else "")
+        PROGRAMMES.append(P("aitf-" + re.sub(r"[^a-z0-9]+", "-", (r["name"] + " " + r["type"] + " " + r["year"]).lower())[:60], r["name"], AITF_KIND,
+                            " ".join(shares), parts, f"{detail} approved in {r['year']}; lead financier {r['lead']}.", AITF_SRC, amount=r["amount"],
+                            period=r["year"], note="Full grant amount (the Investments view counts only the Franc Zone share)."))
+        _AITF_SECT[PROGRAMMES[-1]["programme_id"]] = [broad_sector(r["sector"] + " " + r["name"])]
+    PROGRAMMES = [p for p in PROGRAMMES if any(c in COUNTRIES for c in p["countries"])]
+    PROG_SECTORS = {'tei-ci-cocoa': ['Agriculture and food systems', 'Energy and climate'], 'tei-ci-lowcarbon': ['Energy and climate', 'Transport and corridors'], 'tei-ci-peace': ['Governance and budget support'], 'tei-sn-green': ['Agriculture and food systems', 'Energy and climate', 'Digital and telecoms'], 'tei-bj-port': ['Transport and corridors'], 'tei-bj-energy': ['Energy and climate'], 'tei-bj-jobs': ['Education and skills', 'Financial sector and SMEs', 'Digital and telecoms'], 'tei-bf-greendeal': ['Agriculture and food systems', 'Energy and climate', 'Digital and telecoms', 'Education and skills'], 'tei-bf-stability': ['Governance and budget support', 'Other (social, humanitarian, multi-sector)'], 'tei-ml-climate': ['Energy and climate', 'Agriculture and food systems'], 'tei-ml-youth': ['Education and skills', 'Financial sector and SMEs'], 'tei-ne-futures': ['Education and skills'], 'tei-ne-governance': ['Governance and budget support'], 'tei-tg-decentral': ['Governance and budget support'], 'tei-tg-agri': ['Agriculture and food systems', 'Financial sector and SMEs'], 'tei-tg-energy': ['Energy and climate', 'Digital and telecoms'], 'tei-gw-education': ['Education and skills'], 'tei-atlantic': ['Governance and budget support'], 'tei-centralmed': ['Governance and budget support'], 'tei-iyba': ['Financial sector and SMEs'], 'tei-opvet': ['Education and skills'], 'tei-mav': ['Health', 'Industry and trade'], 'tei-water': ['Water and sanitation'], 'gg-sn-hann': ['Water and sanitation', 'Energy and climate'], 'gg-sn-brt': ['Transport and corridors'], 'gg-sn-ziguinchor': ['Transport and corridors'], 'gg-sn-river': ['Agriculture and food systems', 'Water and sanitation'], 'gg-sn-medusa': ['Digital and telecoms'], 'gg-bj-wapp': ['Energy and climate'], 'gg-bj-roads': ['Transport and corridors'], 'gg-bj-cotonou-ww': ['Water and sanitation'], 'gg-bj-tvet': ['Education and skills'], 'gg-ci-solar': ['Energy and climate'], 'gg-ci-backbone': ['Energy and climate'], 'gg-ci-300m': ['Energy and climate', 'Agriculture and food systems', 'Financial sector and SMEs'], 'gg-tg-coast': ['Energy and climate'], 'gg-dorsale': ['Energy and climate'], 'gg-naturafrica': ['Energy and climate'], 'gg-corr-abj-lagos': ['Transport and corridors'], 'gg-corr-abj-ouaga': ['Transport and corridors'], 'gg-corr-dakar-abj': ['Transport and corridors'], 'gg-corr-cot-niamey': ['Transport and corridors'], 'gg-eib-ppf': ['Transport and corridors', 'Energy and climate'], 'jetp-sn': ['Energy and climate'], 'env-ci': ['Other (social, humanitarian, multi-sector)'], 'env-sn': ['Other (social, humanitarian, multi-sector)'], 'env-bj': ['Other (social, humanitarian, multi-sector)'], 'env-bf': ['Other (social, humanitarian, multi-sector)'], 'env-ml': ['Other (social, humanitarian, multi-sector)'], 'env-ne': ['Other (social, humanitarian, multi-sector)'], 'env-tg': ['Other (social, humanitarian, multi-sector)'], 'env-gw': ['Other (social, humanitarian, multi-sector)'], 'nat-choose-africa-2': ['Financial sector and SMEs'], 'nat-choose-africa-2-ci': ['Financial sector and SMEs'], 'nat-bpifrance-ae': ['Industry and trade'], 'nat-bpifrance-acc': ['Industry and trade'], 'nat-pl-fwe': ['Industry and trade'], 'nat-bgk-africa-limit': ['Industry and trade'], 'nat-cwa': ['Financial sector and SMEs', 'Industry and trade'], 'nat-africaconnect': ['Financial sector and SMEs'], 'nat-mattei': ['Agriculture and food systems', 'Energy and climate', 'Industry and trade'], 'nat-cesce-ci': ['Industry and trade'], 'nat-finexpo': ['Industry and trade'], 'nat-c2d': ['Governance and budget support', 'Other (social, humanitarian, multi-sector)'], 'nat-bpifrance-ebid': ['Industry and trade'], 'nat-sofid': ['Financial sector and SMEs'], 'nat-lusophone-compact': ['Financial sector and SMEs'], 'tei-cm-north': ['Agriculture and food systems', 'Energy and climate', 'Governance and budget support'], 'tei-cf-court': ['Governance and budget support'], 'tei-cg-forests': ['Energy and climate'], 'gg-cm-nachtigal': ['Energy and climate'], 'gg-cm-logone': ['Transport and corridors'], 'gg-cm-transcam': ['Transport and corridors'], 'gg-td-road': ['Transport and corridors'], 'gg-corr-libreville-ndjamena': ['Transport and corridors'], 'gg-corr-douala-kampala': ['Transport and corridors'], 'gg-ga-transgabonais': ['Transport and corridors'], 'gg-cf-backbone': ['Digital and telecoms'], 'gg-cg-forest': ['Energy and climate'], 'gg-ga-forest': ['Energy and climate'], 'env-cm': ['Other (social, humanitarian, multi-sector)'], 'env-cf': ['Other (social, humanitarian, multi-sector)'], 'env-td': ['Other (social, humanitarian, multi-sector)'], 'env-cg': ['Other (social, humanitarian, multi-sector)'], 'env-ga': ['Other (social, humanitarian, multi-sector)']}
+    PROG_SECTORS.update(_AITF_SECT)
+    for _p in PROGRAMMES:  # sector tags for the overlap analysis; manual programmes are tagged from their text
+        _p["sectors"] = PROG_SECTORS.get(_p["programme_id"]) or [broad_sector(_p["name"] + " " + _p["description"])]
+    with open(OUT / "programmes.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=list(PROGRAMMES[0].keys()))
+        w.writeheader()
+        for p in PROGRAMMES:
+            w.writerow({**p, "countries": " ".join(p["countries"]), "participants": " ".join(p["participants"]), "sectors": "; ".join(p["sectors"])})
+
+    with open(OUT / "manual_rejected.csv", "w", newline="", encoding="utf-8") as fh:  # rows from your manual files that need fixing
+        w = csv.DictWriter(fh, fieldnames=["file", "row", "title", "problems"])
+        w.writeheader()
+        for r in rejected:
+            w.writerow({"file": r.get("file", "manual_entries.csv"), **{k: r[k] for k in ("row", "title", "problems")}})
+    if rejected:
+        print(f"{len(rejected)} manual row(s) set aside: see data/manual_rejected.csv")
+
+    with open(OUT / "regional_programmes.csv", "w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=["investment_id", "institution_id", "source_id", "region", "title", "year", "amount_eur", "sector_broad", "instrument", "source_url", "note"])
+        w.writeheader(); w.writerows(regional)
+
+    import collections, urllib.request
+    # ---- Source register (shown in the Sources tab): every source, what it provides, its licence and how many deals it contributes
+    PUB = "Public website; reuse with attribution"
+    REGISTER = [
+        ("iati", "IATI activity data (via d-portal)", "IATI Standard / d-portal", "https://d-portal.org", "API queries (XML and JSON), monthly",
+         "Activities, commitments, disbursements, budgets, sectors and implementing organisations for AFD, KfW (via BMZ), FMO, Invest International, DGGF, Atradius DSB, the EBRD, the European Commission (DG INTPA, ECHO, FPI) and World Bank trust funds.",
+         ["iati"], "Each publisher's open licence (mostly CC BY 4.0 or ODbL), registered on the IATI Registry", "Figures"),
+        ("iati-regional", "IATI regional activities", "IATI Standard / d-portal", "https://d-portal.org", "Full publisher files read page by page, monthly",
+         "Africa-wide, Sub-Saharan, West and Central African activities of the Commission and KfW.", ["iati-regional"], "As above", "Regional layer"),
+        ("eib-api", "EIB signed loans (country and regional lists)", "European Investment Bank", "https://www.eib.org/en/projects/loans/index", "JSON behind the EIB's project pages, monthly",
+         "Signed loans by country since 1999, and regional loans for Africa, West Africa and Central Africa.", ["eib-api"], PUB + " (EIB legal notice)", "Figures"),
+        ("proparco-web", "Proparco project list and project pages", "Proparco (AFD Group)", "https://www.proparco.fr/en/projects/list", "Web pages read monthly",
+         "Projects with country, year, amount, instrument, client and E&S category.", ["proparco-web"], PUB, "Figures"),
+        ("bio-web", "BIO investment portfolio", "BIO (Belgium)", "https://www.bio-invest.be/en/investments", "Web pages read monthly",
+         "Investments by country with amount, date and type.", ["bio-web"], PUB, "Figures"),
+        ("deg-csv", "DEG investments database (CSV export)", "DEG (KfW Group)", "https://deginvest-investments.de/", "CSV download, monthly",
+         "Commitments since 2021 with country, amount, instrument and E&S category.", ["deg-csv"], PUB, "Figures"),
+        ("finnfund-wp", "Finnfund investments", "Finnfund", "https://www.finnfund.fi/en/investments/", "WordPress data feed, monthly",
+         "Investments by country with amount bands.", ["finnfund-wp"], PUB, "Figures"),
+        ("ifu-wp", "Impact Fund Denmark investments", "Impact Fund Denmark (IFU)", "https://impactfund.dk/investment-portfolio/", "WordPress data feed, monthly",
+         "Investments by country.", ["ifu-wp"], PUB, "Figures"),
+        ("cofides-web", "COFIDES projects", "COFIDES (Spain)", "https://www.cofides.es/en/projects", "Web pages read monthly",
+         "Projects by country with sector and instrument.", ["cofides-web"], PUB, "Figures"),
+        ("oeeb-web", "OeEB projects at a glance", "OeEB (Austria)", "https://www.oe-eb.at/en/our-projects/projects-at-a-glance.html", "All project pages read monthly",
+         "Projects naming a Franc Zone country, with volume and date.", ["oeeb-web"], PUB, "Figures"),
+        ("eutf-web", "EU Emergency Trust Fund for Africa programmes", "European Commission", "https://trust-fund-for-africa.europa.eu/our-programmes_en", "Programme pages read monthly",
+         "EU contribution, locations, duration, theme and implementing partner of each programme.", ["eutf-web"], "European Commission reuse policy (CC BY 4.0)", "Figures"),
+        ("edfimc-web", "ElectriFI and AgriFI projects", "EDFI Management Company", "https://edfimc.eu/what-we-do/electrifi/", "Project pages read monthly",
+         "Deals with country, year, instrument and amount.", ["edfimc-web"], PUB, "Figures"),
+        ("eu-aitf", "EU-Africa Infrastructure Trust Fund grants", "EU-AITF (managed by the EIB)", "https://www.eu-africa-infrastructure-tf.net/activities/grant-operations.pdf", "Annual report 2019 table and grant list (static)",
+         "Every grant with countries, net amount, type, lead financier and status (2019 annual report: eib.org).", ["eu-aitf"], PUB, "Figures"),
+        ("eu-blending-list", "EU blending operations approved by the Commission", "European Commission (DG INTPA)", BLENDING_SRC, "PDF list (static)",
+         "Blending grants with country, lead financier, total project cost and EU contribution; used to tag deals already counted and to add missing ones.", ["eu-blending-list"], "European Commission reuse policy (CC BY 4.0)", "Figures"),
+        ("curated", "Curated deals from public sources", "Press releases, annual reports and specialist press", "", "Hand-checked, each deal links its own source",
+         "Deals by BGK, KUKE, SACE, CDP, EIFO, Credendo, Bpifrance Assurance Export and Swedfund that no data feed covers.", ["curated"], "Per source", "Figures"),
+        ("manual", "Your manual entries", "data/manual_entries.csv", "", "Edited on GitHub",
+         "Deals you add from information requests and reports; each row needs a source link.", ["manual"], "Per source", "Figures"),
+        ("programmes", "Programme sources", "European Commission country pages, EEAS, UN, institutions", "https://international-partnerships.ec.europa.eu/policies/global-gateway_en", "Hand-checked, each programme links its own source",
+         "Team Europe Initiatives, Global Gateway flagships, EU envelopes and national programmes.", [], "Per source", "Programmes"),
+        ("oecd-crs", "OECD Creditor Reporting System (1999-2009)", "OECD", "https://data-explorer.oecd.org/vis?lc=en&df[ds]=dsDisseminateFinalDMZ&df[id]=DSD_CRS%40DF_CRS&df[ag]=OECD.DCD.FSD", "Data interface (SDMX), monthly",
+         "Project-level commitments of the EU institutions and EU member states' development banks, DFIs and export credit agencies in 1999-2009, "
+         "used only for institution-years that no other source covers; debt relief left out.", ["oecd-crs"], "OECD terms (free reuse with attribution)", "Figures"),
+        ("wb-api", "World Bank projects", "World Bank", "https://projects.worldbank.org", "Projects API, monthly",
+         "IBRD/IDA projects for the non-EU comparison.", ["wb-api"], "World Bank open data (CC BY 4.0)", "Non-EU comparison"),
+        ("aiib-web", "AIIB project list", "Asian Infrastructure Investment Bank", "https://www.aiib.org/en/projects/list/index.html", "Project data file, monthly",
+         "Projects for the non-EU comparison.", ["aiib-web"], PUB, "Non-EU comparison"),
+        ("ecb-fx", "ECB reference exchange rates", "European Central Bank", "https://data.ecb.europa.eu", "API, monthly",
+         "Monthly average rates used to convert every amount to euros; XOF and XAF use the fixed peg of 655.957.", [], "ECB statistics, free reuse with attribution", "Reference"),
+        ("iati-codes", "IATI sector codes", "IATI Standard", "https://iatistandard.org/reference_downloads/203/codelists/downloads/clv3/json/en/Sector.json", "Download, monthly",
+         "Names of the OECD-DAC sector codes, grouped into the tracker's ten sectors.", [], "Public domain (IATI codelists)", "Reference"),
+        ("map", "Base map and software", "Natural Earth (via world-atlas), globe.gl, topojson-client", "https://github.com/topojson/world-atlas", "Downloaded once and embedded",
+         "Country shapes (Natural Earth, public domain; Crimea redrawn as part of Ukraine), the 3D globe and the shape decoder (MIT and ISC licences).", [], "Public domain / MIT / ISC", "Map and software"),
+        ("fts", "EU Financial Transparency System", "European Commission", "https://ec.europa.eu/budget/financial-transparency-system/index.html", "Yearly downloads, used as a cross-check (2021-2024)",
+         "Who receives EU-budget money for actions in the Franc Zone (EUR 549m in 2021, 1,058m in 2022, 1,187m in 2023, 758m in 2024, Franc Zone shares). "
+         "Cross-check of EU funds implemented by member-state agencies, 2021-2024: AFD 121m, GIZ 94m, Enabel 74m, LuxDev 47m, Expertise France 37m in the FTS, "
+         "against AFD 124m, GIZ 117m, Enabel 106m, LuxDev 41m, Expertise France 72m of Commission-channel deals in this tracker. Same order of magnitude; "
+         "years differ because the FTS dates the EU's agreement with the agency, and the 2024 file does not yet show these agencies. "
+         "The FTS names implementers this tracker lacks: FIIAPP (EUR 24m), AICS (EUR 20m against 4m here) and AECID (EUR 6m). "
+         "Outside its scope: the European Development Fund (most EU aid before 2021) and the EU Trust Fund for Africa.", [], "European Commission reuse policy", "Reference"),
+        ("pwyf", "DFI Transparency Index 2025", "Publish What You Fund", "https://www.publishwhatyoufund.org/dfi-index/", "Reference (scores entered by hand)",
+         "How openly each assessed institution discloses (score out of 100), shown beside the institution in the About tab: explains the gaps in this tracker.",
+         [], "Public website; reuse with attribution", "Reference"),
+        ("teitracker", "Team Europe tracker", "European Commission (Capacity4dev)", "https://capacity4dev.europa.eu/resources/team-europe-tracker/dashboard/region/tei_en", "Requires a login (not used directly)",
+         "Official names and members of Team Europe Initiatives; only public pages are cited in this tracker.", [], "Login required", "Recommended next"),
+    ]
+    counts = collections.Counter(inv["source_id"] for inv in investments)
+    # check every cited link (register, programmes, curated deals); some sites refuse automated checks but open in a browser
+    import concurrent.futures as _cf
+    _cited = collections.defaultdict(set)
+    for r_ in REGISTER:
+        if r_[3]: _cited[r_[3]].add("source register: " + r_[1])
+    for p_ in PROGRAMMES:
+        if p_.get("source_url"): _cited[p_["source_url"]].add("programme: " + p_["name"][:60])
+    for inv in investments:
+        if inv["source_id"] in ("curated", "manual", "eu-blending-list", "eu-aitf") and inv["source_url"]:
+            _cited[inv["source_url"]].add("deal: " + inv["title"][:60])
+    def _check(u):
         try:
-            k = float(r.get("montant_en_keur") or 0)
-        except ValueError:
-            k = 0
-        # The column is in thousand euros, but some services were entered in euros: a study or technical assistance
-        # worth tens of millions is implausible. Such amounts are read as euros and flagged.
-        what = plain((r.get("nature_et_finalite_du_marche") or "") + " " + (r.get("titre_du_contrat_marche_titre_du_projet") or "")).lower()
-        service = re.search(r"etude|study|assistance|appui|support|preparation|avant-projet|structuration|coordination|tor\b|termes de reference|"
-                            r"capacit|roadmap|formation|conseil|expertise|audit|evaluation|supervision|controle|maitrise d.oeuvre|analyse|capitalisation|diagnostic|"
-                            r"cartographie|recherche|communication|animation|accompagnement", what)
-        flagged = k > 100000 or (k > 10000 and bool(service))
-        eur = k if flagged else k * 1000
-        firm = re.sub(r"\s+", " ", (r.get("nom_de_l_attributaire") or "").strip())
-        contracts.append({"f": firm[:90], "ms": ms, "nat": (r.get("nationalite_de_l_attributaire") or "").strip()[:40], "c": cc,
-                          "p": (r.get("titre_du_contrat_marche_titre_du_projet") or "")[:140], "o": (r.get("nature_et_finalite_du_marche") or "")[:160],
-                          "d": contract_date(r.get("date_signature_du_contrat")), "v": round(eur), "flag": flagged, "proj": r.get("id_projet") or ""})
-    flagged_n = sum(1 for c in contracts if c["flag"])
-    if flagged_n:
-        warnings.append(f"AFD contract list: {flagged_n} amount(s) in the 'thousand euro' column were read as euros (studies or technical assistance entered in euros, or values above 100,000); each is flagged in the contractor's panel.")
-import urllib.parse
-AFD_TABLE = "https://opendata.afd.fr/explore/dataset/liste-des-marches-finances-par-lafd-avec-la-participation-financiere-de-lunion-e/table/"
-for c in contracts:   # AFD's own contract list: every contract is paid with European public money
-    c.update({"paid": "European public money: AFD-financed contract (with EU financial participation)", "payer": "afd", "eu": True,
-              "src": AFD_TABLE + "?q=" + urllib.parse.quote(c["f"])})   # AFD's table, filtered on the contract holder
+            return u, urllib.request.urlopen(urllib.request.Request(u, headers={"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) Chrome/124"}), timeout=30).status
+        except Exception as e:
+            return u, getattr(e, "code", None) or type(e).__name__
+    with _cf.ThreadPoolExecutor(12) as _ex:
+        _status = dict(_ex.map(_check, list(_cited)))
+    LINK_CHECKS = {"checked": len(_status), "ok": sum(1 for c in _status.values() if c == 200),
+                   "problems": [[u, str(c), sorted(_cited[u])[:3]] for u, c in sorted(_status.items()) if c not in (200, 202)]}
+    SOURCES_OUT = [{"id": r_[0], "name": r_[1], "provider": r_[2], "url": r_[3], "method": r_[4], "provides": r_[5],
+                    "records": sum(counts.get(x, 0) for x in r_[6]), "licence": r_[7], "role": r_[8], "retrieved": TODAY,
+                    "status": str(_status.get(r_[3], "")) if r_[3] else ""} for r_ in REGISTER]
+    write("sources", SOURCES_OUT, ["id", "name", "provider", "url", "method", "provides", "records", "licence", "role", "retrieved", "status"])
 
-# European firms found by the procurement scraper (national portals and World Bank awards), each with who paid:
-# European public money, or a national budget / World Bank credit (not European public money, shown apart)
-import io
-FZ = {"BJ", "BF", "CI", "GW", "ML", "NE", "SN", "TG", "CM", "CF", "TD", "CG", "GQ", "GA"}
-SCRAPER_DATA = "https://raw.githubusercontent.com/camilopallasco-arch/cfa-procurement-scraper/main/data/"
-NAT_CODE = {"france": "FR", "francaise": "FR", "germany": "DE", "allemagne": "DE", "belgium": "BE", "belgique": "BE", "spain": "ES", "espagne": "ES",
-            "italy": "IT", "italie": "IT", "portugal": "PT", "netherlands": "NL", "pays-bas": "NL", "denmark": "DK", "danemark": "DK", "sweden": "SE",
-            "luxembourg": "LU", "austria": "AT", "finland": "FI", "ireland": "IE", "greece": "GR", "poland": "PL", "czech republic": "CZ", "czechia": "CZ",
-            "slovakia": "SK", "hungary": "HU", "romania": "RO", "bulgaria": "BG", "croatia": "HR", "slovenia": "SI", "estonia": "EE", "latvia": "LV",
-            "lithuania": "LT", "cyprus": "CY", "malta": "MT"}
-PAYER = [(r"trust fund", "wbtf"), (r"\bAFD\b|Agence Fran", "afd"), (r"Union Europ|\bUE\b|\bFED\b|Commission Europ", "eu-intpa"),
-         (r"\bBEI\b|\bEIB\b|Banque Europ", "eib"), (r"\bKfW\b", "kfw-db"), (r"Enabel", "enabel")]
-scraped = 0
-for fname in ("relevant_for_review.csv", "context_european_firms.csv"):
+    # ---- Contractors: European firms that won contracts under AFD projects co-financed by the EU (for the About directory only;
+    # these contracts are paid out of financing already counted, so they are never added to any total)
+    import urllib.request as _ur
+    _cpath = RAW / "afd_contracts.json"
     try:
-        text = get(SCRAPER_DATA + fname, 120).decode("utf-8")
+        _raw = _ur.urlopen(_ur.Request("https://opendata.afd.fr/api/explore/v2.1/catalog/datasets/liste-des-marches-finances-par-lafd-avec-la-participation-financiere-de-lunion-e/exports/json?limit=-1",
+                                       headers={"User-Agent": "Mozilla/5.0 (EU-CFA tracker)"}), timeout=120).read()
+        json.loads(_raw); _cpath.write_bytes(_raw)
     except Exception as e:
-        warnings.append(f"Procurement scraper results not read ({fname}: {e}); its European firms are left out this time.")
-        continue
-    for r in csv.DictReader(io.StringIO(text)):
-        if not re.search(r"European (?:firm|nationality)", r.get("flags", "")):
-            continue                               # only European winners become contractor balls
-        if r.get("id", "").startswith("AFDEU-"):
-            continue                               # AFD's co-financed contracts are already read above from AFD's own data
-        if r.get("id", "").startswith("FTS-"):
-            continue                               # EU-budget recipients (implementers, governments, UN agencies) are not contractors
-        nat = next((NAT_CODE[w.strip().lower()] for w in re.split(r"[;,/]", r.get("winner_nationality", "")) if w.strip().lower() in NAT_CODE), None)
-        members, _ = contract_members(r.get("winner", ""), nat, plain)
-        ms = nat or next((m for _, m in members if m), None)
-        if not ms or r.get("country") not in FZ:
-            continue
-        amt, cur = (r.get("amount") or ""), (r.get("currency") or "")
-        v = int(amt) / 655.957 if amt.isdigit() and cur in ("XOF", "XAF") else (int(amt) if amt.isdigit() and cur == "EUR" else 0)
-        paid = r.get("paid_by") or ("European public money" if "European financier" in r.get("flags", "") else "Not European public money")
-        eu = paid.startswith("European public money") or paid.startswith("Shared")
-        payer = next((iid for rx, iid in PAYER if re.search(rx, paid)), None) if eu else None
-        contracts.append({"f": r.get("winner", "")[:90], "ms": ms, "nat": r.get("winner_nationality", "")[:40], "c": r["country"],
-                          "p": r.get("authority", "")[:140], "o": r.get("subject", "")[:160], "d": (r.get("published") or "")[:10],
-                          "v": round(v), "flag": False, "proj": r.get("reference", "")[:60], "paid": paid, "payer": payer, "eu": eu,
-                          "src": r.get("source_page") or r.get("pdf_url") or "", "amt_txt": "" if v or not amt else f"{amt} {cur}"})
-        scraped += 1
-print(f"{scraped} contracts won by European firms read from the procurement scraper")
-_kinds = {}
-for c in contracts:
-    u = c.get("src") or ""
-    if u.startswith("http"):
-        _kinds.setdefault(u.split("?")[0].rsplit("/", 2)[0] if "procurement-detail" in u else u.split("?")[0], u)
-for base, u in _kinds.items():
-    try:
-        _code = urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=40).status
-    except Exception as e:
-        _code = getattr(e, "code", None) or str(e)[:40]
-    if _code != 200:
-        warnings.append(f"Contractor source links: {base} did not answer normally ({_code}); its contracts' source links may be broken.")
+        print("AFD contract list not refreshed:", e)
+    _EU_NAT = {"FRANCE": "FR", "FRANCAISE": "FR", "ALLEMAGNE": "DE", "ALLEMANDE": "DE", "BELGIQUE": "BE", "BELGE": "BE", "ESPAGNE": "ES", "ESPAGNOLE": "ES",
+               "ITALIE": "IT", "ITALIENNE": "IT", "PORTUGAL": "PT", "PORTUGAISE": "PT", "PAYS-BAS": "NL", "PAYS BAS": "NL", "NEERLANDAISE": "NL",
+               "LUXEMBOURG": "LU", "LUXEMBOURGEOISE": "LU", "AUTRICHE": "AT", "AUTRICHIENNE": "AT", "DANEMARK": "DK", "DANOISE": "DK", "SUEDE": "SE",
+               "SUEDOISE": "SE", "FINLANDE": "FI", "FINLANDAISE": "FI", "IRLANDE": "IE", "IRLANDAISE": "IE", "GRECE": "GR", "GRECQUE": "GR",
+               "POLOGNE": "PL", "POLONAISE": "PL", "REPUBLIQUE TCHEQUE": "CZ", "TCHEQUIE": "CZ", "SLOVAQUIE": "SK", "HONGRIE": "HU", "ROUMANIE": "RO",
+               "BULGARIE": "BG", "CROATIE": "HR", "SLOVENIE": "SI", "ESTONIE": "EE", "LETTONIE": "LV", "LITUANIE": "LT", "CHYPRE": "CY", "MALTE": "MT"}
+    _FZN = [("BJ", r"benin"), ("BF", r"burkina"), ("CI", r"cote d.?ivoire"), ("GW", r"guinee[- ]bissau"), ("ML", r"\bmali\b"), ("NE", r"\bniger\b"),
+            ("SN", r"senegal"), ("TG", r"\btogo\b"), ("CM", r"cameroun"), ("CF", r"centrafrique|centrafricaine"), ("TD", r"tchad"),
+            ("GQ", r"guinee equatoriale"), ("GA", r"gabon"), ("CG", r"\bcongo\b")]
+    _plain = lambda t: unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode().upper().strip()
+    def _fz(country):
+        c = _plain(country).lower()
+        if re.search(r"democratique|\brdc\b|kinshasa|conakry", c) or re.fullmatch(r"\s*guinee\s*", c):
+            return None
+        return next((cc for cc, rx in _FZN if re.search(rx, c)), None)
+    # European parent groups: subsidiaries and brand names that appear in contract awards -> (group, member state)
+    PARENTS = [(r"EIFFAGE|CLEMESSY", "Eiffage", "FR"), (r"SOGEA|SATOM|VINCI|EUROVIA|CEGELEC|OMEXOM|ENTREPOSE", "Vinci (Sogea-Satom)", "FR"),
+               (r"\bSUEZ\b|DEGREMONT", "Suez", "FR"), (r"VEOLIA|\bOTV\b|\bSADE\b", "Veolia", "FR"), (r"BOUYGUES|\bCOLAS\b|\bETDE\b", "Bouygues (Colas)", "FR"),
+               (r"RAZEL|FAYAT", "Fayat (Razel-Bec)", "FR"), (r"\bENGIE\b|COFELY|INEO", "Engie", "FR"), (r"\bSPIE\b", "Spie", "FR"),
+               (r"SCHNEIDER", "Schneider Electric", "FR"), (r"SAGEMCOM", "Sagemcom", "FR"), (r"VERGNET", "Vergnet", "FR"), (r"\bEGIS\b", "Egis", "FR"),
+               (r"ARTELIA", "Artelia", "FR"), (r"\bSETEC\b", "Setec", "FR"), (r"\bBRL\b", "BRL Ingénierie", "FR"), (r"BOLLORE", "Bolloré", "FR"),
+               (r"\bRMT\b", "RMT Industrie & Elektrotechnik", "DE"), (r"SIEMENS", "Siemens", "DE"), (r"STRABAG", "Strabag", "AT"),
+               (r"BESIX", "Besix", "BE"), (r"JAN DE NUL", "Jan De Nul", "BE"), (r"\bDEME\b", "DEME", "BE"), (r"TRACTEBEL", "Tractebel (Engie)", "BE"),
+               (r"BOSKALIS", "Boskalis", "NL"), (r"VAN OORD", "Van Oord", "NL"), (r"HASKONING", "Royal HaskoningDHV", "NL"), (r"ARCADIS", "Arcadis", "NL"),
+               (r"\bSENER\b", "Sener", "ES"), (r"ELECNOR", "Elecnor", "ES"), (r"ISOLUX", "Isolux Corsán", "ES"),
+               (r"SALINI|WEBUILD|IMPREGILO", "Webuild", "IT"), (r"GHELLA", "Ghella", "IT"), (r"MOTA[- ]ENGIL", "Mota-Engil", "PT")]
+    def contract_members(name, eu_ms, plain):
+        """Split a consortium name into its partners; return ([(group, member state), ...], number of partners).
+        Partners found in PARENTS get their group and nationality; a single firm not in PARENTS keeps its name and the dataset's nationality."""
+        clean = re.sub(r"\b(GROUPEMENT|GPT|CONSORTIUM|JOINT VENTURE|JV)\b\s*:?", " ", plain(name))
+        parts = [p.strip() for p in re.split(r"\s*/\s*|\s+\+\s+|\s+-\s+|;|\s+ET\s+", clean) if p.strip()]
+        found = []
+        for p in parts:
+            hit = next(((g, m) for rx, g, m in PARENTS if re.search(rx, p)), None)
+            if hit and hit not in found:
+                found.append(hit)
+        if found:
+            return found, max(len(parts), len(found))
+        return [(re.sub(r"\s+", " ", name.strip())[:90], eu_ms)], 1
+    _firms = {}
+    if _cpath.exists():
+        for r in json.load(open(_cpath, encoding="utf-8")):
+            cc = _fz(r.get("pays_beneficiaire"))
+            if not cc:
+                continue
+            nats = [p.strip() for p in re.split(r"[/,;]| ET | - ", _plain(r.get("nationalite_de_l_attributaire")))]
+            ms = next((_EU_NAT[p] for p in nats if p in _EU_NAT), None)
+            if not ms:
+                continue
+            try:
+                k = float(r.get("montant_en_keur") or 0)
+            except ValueError:
+                k = 0
+            what = _plain((r.get("nature_et_finalite_du_marche") or "") + " " + (r.get("titre_du_contrat_marche_titre_du_projet") or "")).lower()
+            service = re.search(r"etude|study|assistance|appui|support|preparation|structuration|coordination|termes de reference|capacit|formation|conseil|"
+                                r"expertise|audit|evaluation|supervision|controle|maitrise d.oeuvre|analyse|diagnostic|cartographie|recherche|communication|accompagnement", what)
+            eur = k if (k > 100000 or (k > 10000 and service)) else k * 1000
+            members, n_parts = contract_members(r.get("nom_de_l_attributaire") or "", ms, _plain)   # same rule as the network: parent groups, consortium partners
+            for g, m in members:
+                key = re.sub(r"[^a-z0-9]+", "-", _plain(g).lower()).strip("-")[:60]
+                f = _firms.setdefault(key, {"f": g, "ms": m, "c": set(), "v": 0.0, "n": 0})
+                f["c"].add(cc); f["v"] += eur / n_parts; f["n"] += 1
+    CONTRACTORS = [{"f": f["f"], "ms": f["ms"], "c": sorted(f["c"]), "v": round(f["v"]), "n": f["n"]} for f in _firms.values()]
+    print(len(CONTRACTORS), "European contractor firms (AFD contract list)")
 
-# contractor nodes: one per firm, linked to the institution that paid (only when it is European public money),
-# to the country of the contract and to the firm's member state
-firm_key = lambda f: "x:" + re.sub(r"[^a-z0-9]+", "-", plain(f).lower()).strip("-")[:60]
-for ct in contracts:
-    members, n_parts = contract_members(ct["f"], ct["ms"], plain)
-    ct["g"] = [[g, m] for g, m in members]; ct["share"] = round(1 / n_parts, 4); ct["parts"] = n_parts
-    for g, m in members:
-        fid = firm_key(g)
-        node(fid, "contractor", g, ms=m)
-        val = ct["v"] / n_parts
-        nodes[fid]["v"] += val
-        nodes[fid]["eu_v"] = nodes[fid].get("eu_v", 0) + (val if ct.get("eu") else 0)
-        if ct.get("eu") and ct.get("payer") and ("i:" + ct["payer"]) in nodes:   # a European institution is linked only when it paid
-            l = links[("i:" + ct["payer"], fid)]; l["v"] += val; l["n"] += 1
-        if ("c:" + ct["c"]) in nodes:
-            l = links[(fid, "c:" + ct["c"])]; l["v"] += val; l["n"] += 1
-            if not ct.get("eu"):
-                l["others"] = l.get("others", 0) + val       # paid by a national budget or a World Bank credit
-for nid, n in list(nodes.items()):
-    if n["k"] == "contractor" and n.get("ms"):
-        node("m:" + n["ms"], "memberstate", MS_NAMES.get(n["ms"], n["ms"]))
-        links[("m:" + n["ms"], nid)]["n"] += 1
+    # Publish What You Fund, DFI Transparency Index 2025: how openly each assessed institution discloses (score out of 100).
+    # Non-sovereign (private-sector) portfolio; sovereign portfolio where assessed. Institutions not listed were not assessed.
+    PWYF_2025 = {"ebrd": "45.1/100 (public-sector portfolio 55.8)", "eib": "43.6/100 (public-sector portfolio 46.3)", "proparco": "43.5/100",
+                 "finnfund": "35.0/100", "swedfund": "34.2/100", "fmo": "32.9/100", "deg": "32.8/100", "bio": "32.4/100",
+                 "oeeb": "25.0/100", "ifu": "23.8/100"}
+    # compact bundle for the website
+    bundle = {"generated": TODAY, "programmes": PROGRAMMES,
+              "places": {k: {"name": v[0], "lat": v[1], "lon": v[2]} for k, v in PARTICIPANT_PLACES.items()}, "countries": {k: {"name": v[1], "lat": v[2], "lon": v[3], "union": UNION[k]} for k, v in COUNTRIES.items()},
+              "institutions": [dict(r, transparency=PWYF_2025.get(r["institution_id"], "")) for r in inst_rows],
+              "sectors": SECTOR_LIST, "peg_year": PEG_YEAR, "regional": regional,
+              "comparators": [{"i": a["institution_id"], "c": a["country"], "s": comp_inv[a["investment_id"]]["sector_broad"],
+                               "v": a["amount_attributed_eur"], "y": comp_inv[a["investment_id"]]["year"], "n": comp_inv[a["investment_id"]]["instrument"]}
+                              for a in comparators if a["amount_attributed_eur"]],
+              "investments": [{k: inv[k] for k in ("investment_id", "institution_id", "title", "client", "client_domicile",
+                                                   "instrument", "instrument_detail", "tags", "impl_agency", "impl_ms", "sector_broad", "status", "year", "amount_eur", "amount_basis", "es_category",
+                                                   "source_url", "note", "multi_country", "source_id")} | ({"efsd_guarantee": inv["efsd_guarantee"]} if inv.get("efsd_guarantee") else {}) | ({"cofunders": inv["cofunders"], "cofund_project": inv.get("cofund_project", "")} if inv.get("cofunders") else {})
+                              for inv in investments],
+              "sources": SOURCES_OUT, "link_checks": LINK_CHECKS, "blending_cofin": BLENDING_COFIN, "contractors": CONTRACTORS,
+              "allocations": [{k: a[k] for k in ("investment_id", "country", "amount_attributed_eur", "attribution_method",
+                                                 "lat", "lon", "geo_precision")} for a in allocations]}
+    json.dump(bundle, open(OUT / "tracker.json", "w"), ensure_ascii=False, separators=(",", ":"))
+    print(f"{len(investments)} investments, {len(allocations)} country allocations")
+    by = {}
+    for inv in investments:
+        by[inv["institution_id"]] = by.get(inv["institution_id"], 0) + 1
+    print(by)
 
-# ---------------------------------------------------------------- 4. overlap: shared countries and sectors, co-financed projects
-cs = collections.defaultdict(lambda: collections.defaultdict(float))  # institution -> (country, sector) -> euros
-for d in deals.values():
-    for cc in d["c"]:
-        cs[d["i"]][(cc, d["s"])] += d["v"] / max(1, len(d["c"]))
-top = sorted(cs, key=lambda i: -sum(cs[i].values()))[:24]
-matrix = []
-for a in top:
-    row = []
-    for b in top:
-        if a == b:
-            row.append(round(sum(cs[a].values())))
-        else:
-            row.append(round(sum(min(v, cs[b].get(k, 0)) for k, v in cs[a].items() if k in cs[b])))
-    matrix.append(row)
-# overlap %: share of the country-sector combinations where at least one of the two is active in which both are active
-cells = collections.defaultdict(set)   # institution -> {(country, sector)}, counting deals whose amounts are not published too
-for d in deals.values():
-    for cc in d["c"]:
-        cells[d["i"]].add((cc, d["s"]))
-mjac, mco, pairn = [], [], {}
-co_pairs = collections.Counter()
-for a in top:
-    row = []
-    for b in top:
-        if a == b:
-            row.append(100)
-        else:
-            inter, union = len(cells[a] & cells[b]), len(cells[a] | cells[b])
-            row.append(round(100 * inter / union) if union else 0)
-            pairn[f"{a}|{b}"] = [inter, union]
-    mjac.append(row)
-pair_detail = {}
-for ai, a in enumerate(top):
-    for bi, b in enumerate(top):
-        if bi <= ai:
-            continue
-        shared = [(k, cs[a][k], cs[b][k]) for k in cs[a] if k in cs[b] and cs[a][k] > 0 and cs[b][k] > 0]
-        shared.sort(key=lambda x: -min(x[1], x[2]))
-        if shared:
-            pair_detail[f"{a}|{b}"] = [[k[0], k[1], round(x), round(y)] for k, x, y in shared[:25]]
+def step_build():
+    """Inline the data, the world map and both map libraries into the page -> site/index.html"""
+    data = json.dumps(json.load(open(ROOT / "data" / "tracker.json", encoding="utf-8")), ensure_ascii=False, separators=(",", ":"))
+    world = (ROOT / "ref" / "countries-110m.json").read_text(encoding="utf-8")
+    safe = lambda s: s.replace("</", "<\\/")
+    html = TEMPLATE.replace("/*__DATA__*/null", safe(data)).replace("/*__WORLD__*/null", safe(world))
+    libs = {"/*__LIB_TOPOJSON__*/": ("topojson-client.min.js", "https://cdn.jsdelivr.net/npm/topojson-client@3.1.0/dist/topojson-client.min.js"),
+            "/*__LIB_GLOBE__*/": ("globe.gl.min.js", "https://cdn.jsdelivr.net/npm/globe.gl@2.46.2/dist/globe.gl.min.js")}
+    for mark, (fname, url) in libs.items():
+        f = ROOT / "ref" / fname
+        code = f.read_text(encoding="utf-8") if f.exists() else ""
+        if code and "</script" not in code.lower():
+            html = html.replace(f"<script>{mark}</script>", "<script>" + code + "</script>")
+        else:  # library file missing: fall back to loading it from the CDN
+            html = html.replace(f"<script>{mark}</script>", f'<script src="{url}"></script>')
+    (ROOT / "site" / "index.html").write_text(html, encoding="utf-8")
+    print("site/index.html", round(len(html.encode()) / 1e6, 2), "MB")
+    # the data file is published next to the page, so the network tracker can read exactly the same figures
+    (ROOT / "site" / "tracker.json").write_bytes((ROOT / "data" / "tracker.json").read_bytes())
+    print("site/tracker.json published for the network tracker")
 
-# Co-financing: recorded ONLY when a source states that two or more European public financial institutions fund the
-# same project. Accepted statements: (1) a publisher's own IATI record (or its parent project record) names another
-# European institution as a funder alongside its own money; (2) the Commission's list of approved blending operations
-# (EU grant + lead finance institution); (3) an EBRD project page saying the project is co-financed with, or financed
-# alongside, a named European institution; (4) data/cofinancing_verified.csv, checked by hand (each row: a source and a quote).
-# Similar titles, shared place names or shared sectors are NOT evidence and are never used.
-COFIN_STATED = re.compile(r"co-?financ|alongside|in parallel with|parallel financ|grant from|loan from|financing from|investment grant", re.I)
-groups = {}
-def cof_add(key, d, iid, as_named, evidence, src):
-    if iid not in INST or iid == d["i"]:
-        return
-    g = groups.setdefault(key, {"deals": {}, "ev": {}, "c": set()})
-    g["deals"][d["id"]] = d; g["c"].update(d["c"])
-    g["ev"].setdefault(iid, {"i": iid, "as": as_named, "e": evidence, "u": src})
-for d in deals.values():
-    for cf in d.get("cf") or []:
-        cof_add((d["i"], d.get("cp") or d["id"]), d, cf["id"], cf.get("as_named", ""), cf.get("evidence", ""), cf.get("src", d["u"]))
-    if d["i"] == "ebrd" and d.get("eu"):
-        for iid, quote in d["eu"].items():
-            if COFIN_STATED.search(quote):
-                cof_add(("ebrd", d["id"]), d, iid, iid, f"EBRD project page: \u201c{quote}\u201d", d.get("psd") or d["u"])
-verified_path = DATA / "cofinancing_verified.csv"
-if verified_path.exists():   # deal id, co-funding institution id, source url, quote from the source
-    for r in csv.DictReader(open(verified_path, encoding="utf-8-sig")):
-        d = deals.get((r.get("deal_id") or "").strip())
-        if d and r.get("source_url") and r.get("quote"):
-            cof_add(("hand", d["id"]), d, (r.get("cofunder_id") or "").strip(), r.get("cofunder_id", ""), f"Checked by hand: \u201c{r['quote'].strip()}\u201d", r["source_url"].strip())
-        else:
-            warnings.append(f"cofinancing_verified.csv: row for deal {r.get('deal_id')!r} skipped (unknown deal, or no source or quote).")
-cofin = []
-for (pub, _), g in groups.items():
-    ds = sorted(g["deals"].values(), key=lambda d: -d["v"])
-    title = ds[0]["t"]
-    m = [[d["i"], d["t"], d["y"], round(d["v"]), d["u"]] for d in ds]
-    m += [[e["i"], title, ds[0]["y"], None, e["u"]] for e in g["ev"].values()]
-    cofin.append({"c": sorted(g["c"]), "p": pub, "m": m, "ev": list(g["ev"].values()), "v": round(sum(d["v"] for d in ds))})
-# the Commission's list of approved blending operations: each row states that the EU grant and its lead finance
-# institution fund the same project (taken as written in the list, not matched to any deal record)
-EU_BLEND = "eu-blending" if "eu-blending" in INST else "eu-intpa"
-for b in T.get("blending_cofin", []):
-    if b.get("lead_id") not in INST:
-        continue
-    ev = f"Commission list of approved blending operations: \u2018{b['title']}\u2019 ({b['year']}), lead finance institution {b['lead']}; EU contribution \u20ac{b['eu_eur'] / 1e6:.2f}m in a \u20ac{b['total_eur'] / 1e6:.1f}m project"
-    cofin.append({"c": [b["country"]], "p": EU_BLEND, "v": b["eu_eur"],
-                  "m": [[EU_BLEND, b["title"], b["year"], b["eu_eur"], b["src"]], [b["lead_id"], b["title"], b["year"], None, b["src"]]],
-                  "ev": [{"i": b["lead_id"], "as": f"Lead finance institution: {b['lead']}", "e": ev, "u": b["src"]}]})
-cofin.sort(key=lambda c: -c["v"])
-co_count = collections.Counter()
-for c in cofin:
-    ins = sorted({m[0] for m in c["m"]})
-    for x in range(len(ins)):
-        for y in range(x + 1, len(ins)):
-            co_count[(ins[x], ins[y])] += 1
-mco = [[0 if a == b else co_count.get(tuple(sorted((a, b))), 0) for b in top] for a in top]
+FETCH_STEPS = ["reference", "iati", "iati_regional", "proparco", "bio", "wp", "eib", "cofides", "noneu", "oeeb", "eutf", "edfimc", "oecd"]
 
-# ---------------------------------------------------------------- 4b. monthly review: the deals each tracker update added
-# The network compares this version of the tracker's data with the previous one it saw, and records the new deals.
-known_path, review_path = DATA / "known_deals.json", DATA / "monthly_review.json"
-review = json.load(open(review_path, encoding="utf-8")) if review_path.exists() else []
-SEED_KNOWN = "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"   # deals known on 2026-10-27, with their titles
-import zlib as _zlib, base64 as _b64
-seed = json.loads(_zlib.decompress(_b64.b64decode(SEED_KNOWN)))
-known = json.load(open(known_path, encoding="utf-8")) if known_path.exists() else seed
-def deal_key(d):   # institution + title: recognises a deal that its source re-published under a new identifier
-    return [d["i"], re.sub(r"[^a-z0-9]+", " ", unicodedata.normalize("NFKD", d["t"]).encode("ascii", "ignore").decode().lower()).strip()]
-current_ids = sorted(deals)
-def review_entry(prev):
-    prev_ids, prev_keys = set(prev.get("ids", [])), prev.get("keys", {})
-    gone = {tuple(prev_keys[i]) for i in prev_ids - set(current_ids) if i in prev_keys}
-    fresh = [deals[i] for i in set(current_ids) - prev_ids]
-    reid = [d for d in fresh if tuple(deal_key(d)) in gone]            # same deal, new identifier: not new money
-    new = sorted((d for d in fresh if tuple(deal_key(d)) not in gone), key=lambda d: -d["v"])
-    yr = int(generated[:4]) if generated[:4].isdigit() else TODAY.year
-    recent = lambda d: bool(d["y"]) and d["y"].isdigit() and int(d["y"]) >= yr - 1
-    return {"generated": generated, "baseline": False, "since": prev.get("generated", ""), "n": len(new),
-            "total": round(sum(d["v"] for d in new)), "recent_n": sum(1 for d in new if recent(d)),
-            "recent_total": round(sum(d["v"] for d in new if recent(d))), "reid": len(reid),
-            "top": [[d["i"], d["t"], d["c"], d["y"], round(d["v"]), d["u"], d["n"], d["s"], recent(d)] for d in new[:15]]}
-if known is None:
-    review.append({"generated": generated, "baseline": True, "n": len(current_ids), "total": round(sum(d["v"] for d in deals.values()))})
-elif known.get("generated") != generated:
-    review = [r for r in review if r.get("generated") != generated]
-    review.append(review_entry(known))
-# reviews made before identifier changes were recognised: recompute them against the saved starting point
-for k, r in enumerate(review):
-    if not r.get("baseline") and "reid" not in r and r.get("generated") == generated and r.get("since") == seed.get("generated"):
-        review[k] = review_entry(seed)
-json.dump({"generated": generated, "ids": current_ids, "keys": {i: deal_key(deals[i]) for i in current_ids}}, open(known_path, "w"))
-json.dump(review, open(review_path, "w", encoding="utf-8"), ensure_ascii=False)
-
-# ---------------------------------------------------------------- 5. timeline: yearly commitments by type and by country
-years = list(range(1999, TODAY.year + 1))
-series = collections.defaultdict(lambda: collections.defaultdict(float))
-for d in deals.values():
-    if not d["y"] or not d["y"].isdigit() or int(d["y"]) < 1999:
-        continue
-    t = INST[d["i"]]["type"]
-    share = d["v"] / max(1, len(d["c"]))
-    for cc in d["c"]:
-        series["ALL|" + t][int(d["y"])] += share
-        series[cc + "|" + t][int(d["y"])] += share
-timeline = {k: [round(v.get(y, 0)) for y in years] for k, v in series.items()}
-
-# ---------------------------------------------------------------- 6. events (data/events.csv), with a source check
-events = []
-EVENTS_DEFAULT = r'''date,end_date,status,category,countries,title,description,source_url
-1999-01-01,,past,Monetary,ALL,"CFA francs pegged to the euro","The West African (XOF) and Central African (XAF) CFA francs move from the French franc to a fixed euro peg at the same rate, guaranteed by the French Treasury.",https://en.wikipedia.org/wiki/CFA_franc
-2000-04-03,2000-04-04,past,EU–Africa policy,ALL,"First Africa–EU Summit (Cairo)","First summit of European and African heads of state and government.",https://en.wikipedia.org/wiki/Africa-EU_Summit
-2000-06-23,,past,EU–Africa policy,ALL,"Cotonou Agreement signed","Twenty-year partnership agreement between the EU and the ACP states, framing European Development Fund aid and EIB lending.",https://en.wikipedia.org/wiki/Cotonou_Agreement
-2007-12-08,2007-12-09,past,EU–Africa policy,ALL,"Second Africa–EU Summit (Lisbon) and Joint Africa-EU Strategy","Adoption of the Joint Africa-EU Strategy; the EU-Africa Infrastructure Trust Fund starts approving grants the same year.",https://en.wikipedia.org/wiki/Africa-EU_Summit
-2015-11-12,,past,Financing instrument,ALL,"EU Emergency Trust Fund for Africa launched (Valletta)","Created at the Valletta summit on migration; its Sahel and Lake Chad window covers seven Franc Zone countries.",https://en.wikipedia.org/wiki/Valletta_Summit_on_Migration
-2017-03-01,,past,Financing instrument,CI|SN,"Côte d'Ivoire and Senegal join the G20 Compact with Africa","Germany-initiated G20 initiative; Benin, Burkina Faso and Togo join in 2017–2018.",https://www.compactwithafrica.org/en/programs/g20-compact-with-africa
-2017-11-29,2017-11-30,past,EU–Africa policy,ALL,"Fifth AU–EU Summit (Abidjan)","Summit hosted in Côte d'Ivoire, focused on youth and investment.",https://en.wikipedia.org/wiki/Africa-EU_Summit
-2019-12-21,,past,Monetary,BJ|BF|CI|GW|ML|NE|SN|TG,"Reform of the West African CFA franc announced","France and the WAEMU announce the planned 'Eco', the end of the obligation to deposit half of reserves with the French Treasury and France's withdrawal from BCEAO governing bodies; the euro peg is kept.",https://en.wikipedia.org/wiki/Eco_(currency)
-2020-08-18,,past,Politics & security,ML,"Coup d'état in Mali","President Ibrahim Boubacar Keïta is overthrown; a second coup follows in May 2021.",https://en.wikipedia.org/wiki/2020_Malian_coup_d%27%C3%A9tat
-2021-05-24,,past,Politics & security,ML,"Second coup d'état in Mali","The transitional president and prime minister are arrested; Colonel Assimi Goïta takes power.",https://en.wikipedia.org/wiki/2021_Malian_coup_d%27%C3%A9tat
-2021-12-01,,past,EU–Africa policy,ALL,"Global Gateway launched","The European Commission presents Global Gateway, a strategy to mobilise up to €300 billion for infrastructure worldwide by 2027.",https://ec.europa.eu/commission/presscorner/detail/en/ip_21_6433
-2022-01-24,,past,Politics & security,BF,"Coup d'état in Burkina Faso (January)","President Roch Marc Christian Kaboré is overthrown; a second coup follows in September 2022.",https://en.wikipedia.org/wiki/January_2022_Burkina_Faso_coup_d%27%C3%A9tat
-2022-02-17,2022-02-18,past,EU–Africa policy,ALL,"Sixth EU–AU Summit and Africa-Europe Investment Package","Brussels summit; the EU announces €150 billion for the Africa-Europe Investment Package, half of Global Gateway.",https://www.csis.org/analysis/global-gateways-infrastructure-plan-africa-announced-eu-au-summit
-2022-09-30,,past,Politics & security,BF,"Second coup d'état in Burkina Faso","Captain Ibrahim Traoré takes power.",https://en.wikipedia.org/wiki/September_2022_Burkina_Faso_coup_d%27%C3%A9tat
-2022-09-01,,past,Financing instrument,GW|GQ,"Lusophone Compact guarantee agreement","Portugal and the African Development Bank sign a guarantee of up to €400 million for private-sector projects in Portuguese-speaking African countries, including Guinea-Bissau and Equatorial Guinea.",https://clubofmozambique.com/news/afdb-and-portugal-sign-eur-400-million-guarantee-agreement-to-underpin-lusophone-compact/
-2023-06-22,,past,Financing instrument,SN,"Senegal Just Energy Transition Partnership","International partners, including the EU, France and Germany, announce €2.5 billion to raise renewables in Senegal's power mix.",https://international-partnerships.ec.europa.eu/countries/senegal_en
-2023-07-26,,past,Politics & security,NE,"Coup d'état in Niger","President Mohamed Bazoum is overthrown by the presidential guard led by General Abdourahamane Tiani.",https://en.wikipedia.org/wiki/2023_Nigerien_coup_d%27%C3%A9tat
-2023-07-29,,past,EU–Africa policy,NE,"EU suspends budget support and security cooperation with Niger","The EU High Representative announces the immediate end of budget support and the indefinite suspension of security cooperation.",https://www.aljazeera.com/news/2023/7/29/blinken-offers-nigers-ousted-leader-bazoum-unflagging-support
-2023-08-30,,past,Politics & security,GA,"Coup d'état in Gabon","President Ali Bongo Ondimba is overthrown after a disputed election; General Brice Oligui Nguema takes power.",https://en.wikipedia.org/wiki/2023_Gabonese_coup_d%27%C3%A9tat
-2024-01-29,,past,Financing instrument,CI|CG,"Italy presents the Mattei Plan for Africa (Rome summit)","Italy's Africa strategy, delivered through CDP, SIMEST and SACE; Côte d'Ivoire and the Republic of the Congo are among the first priority countries.",https://www.ilviaggiomagazine.it/piano-mattei-sogno-o-realta-il-viceministro-cirielli-tracciata-la-strada-ora-velocizziamo-i-progetti/
-2025-01-29,,past,Politics & security,BF|ML|NE,"Burkina Faso, Mali and Niger leave ECOWAS","The withdrawal of the three Sahel states, which have formed the Alliance of Sahel States, becomes effective.",https://www.aljazeera.com/amp/news/2025/1/29/military-governments-lead-west-african-trio-out-of-ecowas-regional-bloc
-2025-11-24,2025-11-25,past,EU–Africa policy,ALL,"Seventh AU–EU Summit (Luanda)","Summit in Angola on connectivity, Global Gateway, debt sustainability and coordination with national plans such as Italy's Mattei Plan.",https://en.wikipedia.org/wiki/7th_European_Union%E2%80%93African_Union_Summit
-2027-04-12,2027-04-18,upcoming,Summit / meeting,ALL,"IMF–World Bank Spring Meetings (Washington)","Finance ministers and central bankers, including those of the BCEAO and BEAC countries, meet on debt, concessional lending and development finance.",https://www.worldbank.org/en/meetings/splash/about
-2027-06-08,2027-06-09,to be confirmed,Summit / meeting,ALL,"Third Global Gateway Forum (Brussels)","Announced for 8–9 June 2027; the EU's investment target is reported to rise to €400 billion. No official date has been published yet.",https://hellenicaid.mfa.gr/en/global-gateway-forum-2027-brussels-8-9-june-2027/
-2027-10-04,2027-10-09,upcoming,Summit / meeting,ALL,"IMF–World Bank Annual Meetings (Washington)","Annual meetings of the IMF and World Bank Group boards of governors.",https://www.worldbank.org/en/meetings/splash/about
-'''
-if not (DATA / "events.csv").exists():
-    (DATA / "events.csv").write_text(EVENTS_DEFAULT, encoding="utf-8")
-for r in csv.DictReader(open(DATA / "events.csv", encoding="utf-8-sig")):
-    r = {k.strip(): (v or "").strip() for k, v in r.items() if k}
-    if not r.get("date") or not r.get("title"):
-        continue
-    status = r.get("status") or ("upcoming" if r["date"] > TODAY.isoformat() else "past")
-    if status == "upcoming" and r["date"] < TODAY.isoformat():
-        status = "past"
-    try:
-        code = urllib.request.urlopen(urllib.request.Request(r["source_url"], headers=UA), timeout=40).status if r.get("source_url") else "no source"
-    except Exception as e:
-        code = getattr(e, "code", None) or str(e)[:40]
-    if code != 200:
-        warnings.append(f"Event \u201c{r['title']}\u201d: source did not answer normally ({code}); check it by hand.")
-    events.append({"d": r["date"], "e": r.get("end_date", ""), "st": status, "cat": r.get("category", ""),
-                   "cc": r.get("countries", "ALL").split("|"), "t": r["title"], "x": r.get("description", ""), "u": r.get("source_url", "")})
-events.sort(key=lambda e: e["d"])
+def main(steps):
+    inv = ROOT / "data" / "investments.csv"
+    before = {r["investment_id"]: r for r in csv.DictReader(open(inv, encoding="utf-8"))} if inv.exists() else {}
+    failed = []
+    for s in [x for x in FETCH_STEPS if x in steps]:
+        print(f"== {s}", flush=True)
+        try:
+            globals()["step_" + s]()
+        except Exception as e:  # one broken website must not stop the update: last month's raw files are kept
+            print(f"!! {s} failed: {e!r}", flush=True)
+            failed.append(s)
+    if "normalize" in steps:
+        print("== normalize", flush=True)
+        step_normalize()
+        after = {r["investment_id"]: r for r in csv.DictReader(open(inv, encoding="utf-8"))}
+        added = [k for k in after if k not in before]
+        removed = [k for k in before if k not in after]
+        changed = [k for k in after if k in before and (after[k]["amount_eur"], after[k]["status"]) != (before[k]["amount_eur"], before[k]["status"])]
+        log = ROOT / "data" / "changelog.csv"
+        new = not log.exists()
+        with open(log, "a", newline="", encoding="utf-8") as fh:
+            w = csv.writer(fh)
+            if new:
+                w.writerow(["run_date", "added", "removed", "changed", "failed_sources"])
+            w.writerow([datetime.date.today().isoformat(), len(added), len(removed), len(changed), " ".join(failed)])
+        print(f"added {len(added)}, removed {len(removed)}, changed {len(changed)}, failed sources: {failed or 'none'}")
+    if "build" in steps:
+        print("== build", flush=True)
+        step_build()
 
 TEMPLATE = r'''<!doctype html>
 <html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-<title>EU-CFA Network tracker</title>
-<meta name="description" content="Network, overlap and events of European public financial institutions in the CFA franc zone (WAEMU and CEMAC) since 1999.">
-<meta property="og:title" content="EU-CFA Network tracker">
-<meta property="og:description" content="How European public financial institutions connect, overlap and react to events in the CFA franc zone.">
+<title>EU-CFA Public finance tracker</title>
+<meta name="description" content="European public investment in the CFA franc zone (WAEMU and CEMAC) since the 1999 XOF/XAF-euro peg: deals, programmes and analysis.">
+<meta property="og:title" content="EU-CFA Public finance tracker">
+<meta property="og:description" content="European public investment in the CFA franc zone (WAEMU and CEMAC) since the 1999 XOF/XAF-euro peg.">
+<meta property="og:type" content="website">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
 <link href="https://fonts.googleapis.com/css2?family=IBM+Plex+Sans:wght@400;500;600;700&family=IBM+Plex+Mono:wght@400;500&display=swap" rel="stylesheet">
 <style>
+/* Dark by design: an operations-console look, identical in light and dark system settings */
 :root{
-  --bg:#040a0f; --panel:#08151d; --panel2:#0a1c26; --ink:#d9f4ff; --muted:#8db1c0; --dim:#56798a; --line:#163746; --line-hi:#2a6a80;
-  --accent:#40e8ff; --waemu:#ffbf5c; --cemac:#ff9a7a;
-  --t-dfi:#3aa6ff; --t-bdb:#ff8c42; --t-npb:#2dffc8; --t-eca:#ff3d8e; --t-eu:#ffd84a; --t-wbtf:#e0c8a0; --t-mdb:#b77dff;
-  --k-ms:#ffffff; --k-sec:#7be3c0; --k-ag:#d8b4ff; --k-fw:#9fb4c4; --k-ct:#ff9e6b;
-  --c-mon:#ffd84a; --c-pol:#ff6b6b; --c-eu:#40e8ff; --c-fin:#7be36b; --c-meet:#c592ff;
-  --mono:"IBM Plex Mono",ui-monospace,Menlo,Consolas,monospace; --sans:"IBM Plex Sans","Segoe UI",system-ui,-apple-system,sans-serif;
+  --bg:#040a0f; --bg2:#071219; --panel:rgba(7,18,26,.9); --panel-solid:#08151d;
+  --ink:#d9f4ff; --muted:#8db1c0; --dim:#56798a; --line:#163746; --line-hi:#2a6a80;
+  --accent:#40e8ff; --focus:#40e8ff; --chip:#0a1c26;
+  --ocean:#04141c; --land:#12303c; --land-eu:#1b4556; --land-waemu:#5a4317; --land-cemac:#55271c; --border:#5d93a6; --waemu-line:#ffbf5c; --cemac-line:#ff9a7a;
+  --t-dfi:#3aa6ff; --t-bdb:#ff8c42; --t-npb:#2dffc8; --t-eca:#ff3d8e; --t-eu:#ffd84a; --t-mdb:#b77dff; --t-hum:#ff6b6b; --t-fpi:#8fa3ff; --t-wbtf:#e0c8a0;
+  --t-non:#c3ccd1; --k-tei:#4fa8ff; --k-aitf:#9fd86b; --k-gg:#ffb43f; --k-env:#c592ff; --k-part:#3dffaa; --k-nat:#ff5ba0; --k-efsd:#7fe0ff;
+  --mono:"IBM Plex Mono",ui-monospace,"SFMono-Regular",Menlo,Consolas,monospace;
+  --sans:"IBM Plex Sans","Segoe UI",system-ui,-apple-system,sans-serif;
   color-scheme:dark;
 }
 @media (prefers-color-scheme:dark){:root:not([data-theme="light"]){color-scheme:dark}}
 :root[data-theme="dark"]{color-scheme:dark}
 :root{box-sizing:border-box;padding-top:env(safe-area-inset-top,0px);padding-bottom:env(safe-area-inset-bottom,0px)}
+html{scroll-padding-top:env(safe-area-inset-top,0px)}
 *,*::before,*::after{box-sizing:inherit}
 html,body{height:100%;margin:0}
-body{background:var(--bg);color:var(--ink);font:400 15px/1.5 var(--sans);display:flex;flex-direction:column}
-header{display:flex;align-items:center;gap:20px;padding:12px 22px;border-bottom:1px solid var(--line);flex-wrap:wrap}
-header .code{font:500 12px var(--mono);color:var(--muted);letter-spacing:.06em}
-header h1{margin:0;font-size:20px;font-weight:600}
-nav{display:flex;border:1px solid var(--line-hi);margin-left:auto}
-nav button{appearance:none;border:0;background:transparent;color:var(--muted);font:600 14px var(--sans);padding:9px 18px;cursor:pointer}
-nav button[aria-pressed="true"]{background:rgba(64,232,255,.08);color:var(--ink);box-shadow:inset 0 -2px 0 var(--accent)}
-nav button:focus-visible,button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
-main{flex:1;min-height:0;position:relative}
-.view{position:absolute;top:0;right:0;bottom:0;left:0;display:grid;grid-template-columns:minmax(0,1fr) 400px}
-.view[hidden]{display:none}
+body{background:radial-gradient(ellipse at 35% 45%,#0a2230 0%,var(--bg) 62%);background-color:var(--bg);color:var(--ink);font:400 15px/1.5 var(--sans)}
+.app{display:grid;grid-template-columns:minmax(0,1fr) 8px var(--pw,440px);height:100%}
+.resizer{cursor:col-resize;background:var(--line);position:relative;touch-action:none}
+.resizer::after{content:"";position:absolute;top:50%;left:2px;width:4px;height:44px;margin-top:-22px;border-left:1px solid var(--line-hi);border-right:1px solid var(--line-hi)}
+.resizer:hover,.resizer:focus-visible{background:var(--line-hi);outline:none}
 .stage{position:relative;min-height:0;overflow:hidden}
-aside{border-left:1px solid var(--line);background:var(--panel);overflow:auto;padding:16px 18px}
-aside h2{margin:0 0 4px;font-size:17px}
-aside h3{margin:16px 0 6px;font-size:13px;color:var(--muted);font-weight:600}
-.hint{font-size:13px;color:var(--muted);margin:4px 0 10px}
-.tools{position:absolute;left:14px;top:12px;z-index:2;display:flex;flex-wrap:wrap;gap:6px;max-width:calc(100% - 150px)}
-#netstage .tools{max-width:calc(100% - 390px)}
-.chip{appearance:none;border:1px solid var(--line);background:rgba(4,12,17,.85);color:var(--ink);padding:5px 10px;font:500 12.5px var(--sans);cursor:pointer;display:inline-flex;gap:6px;align-items:center}
+#globe{position:absolute;top:0;right:0;bottom:0;left:0}
+/* faint scanlines and vignette over the globe */
+.stage::after{content:"";position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;background:radial-gradient(ellipse at center,transparent 58%,rgba(0,0,0,.5) 100%)}
+.hud{position:absolute;z-index:2;pointer-events:none}
+.title{left:clamp(16px,3vw,36px);top:clamp(14px,3vh,28px);max-width:40ch}
+.title .code{font:500 12px/1 var(--mono);color:var(--muted);letter-spacing:.08em;margin:0 0 10px}
+.title h1{margin:0;font-weight:600;font-size:clamp(24px,2.8vw,38px);line-height:1.1;letter-spacing:-.005em}
+.title p{margin:.7em 0 0;color:var(--muted);font-size:14px;max-width:46ch}
+.readout{right:clamp(12px,2vw,24px);top:clamp(14px,3vh,28px);font:400 12px/1.7 var(--mono);color:var(--muted);text-align:right;
+  background:rgba(4,12,17,.6);border:1px solid var(--line);padding:8px 12px}
+.readout b{color:var(--ink);font-weight:500}
+.readout .r-total{font:500 14px/1.6 var(--sans);color:var(--muted);margin-top:2px}
+.readout .r-total b{font:600 20px/1.2 var(--sans);color:var(--ink)}
+.readout .r-small{font-size:11px;color:var(--dim)}
+.legend{left:clamp(16px,3vw,36px);bottom:clamp(14px,3vh,28px);display:flex;flex-direction:column;gap:6px;font-size:13px;
+  background:rgba(4,12,17,.72);padding:10px 12px;border:1px solid var(--line)}
+.legend span{display:flex;align-items:center;gap:9px}
+.legend i{width:22px;height:0;border-top:2px dotted;display:inline-block}
+.legend .fz{margin-top:2px}
+.legend i.box{width:14px;height:10px;border:1.5px solid;border-top-width:1.5px}
+.legend small{color:var(--dim);font-family:var(--mono);font-size:11px}
+.bracket::before,.bracket::after{content:"";position:absolute;width:10px;height:10px;border:1px solid var(--accent);pointer-events:none}
+.bracket::before{top:-1px;left:-1px;border-right:0;border-bottom:0}
+.bracket::after{bottom:-1px;right:-1px;border-left:0;border-top:0}
+/* glowing pins */
+.pin{position:relative;width:0;height:0;pointer-events:auto;cursor:pointer;z-index:5}
+.pin b{position:absolute;left:-15px;top:-15px;width:30px;height:30px;border-radius:50%;background:transparent}
+.pin:hover i{transform:scale(1.5)}
+.pin:hover span,.pin:focus-visible span{opacity:1}
+.pin i{position:absolute;left:-4px;top:-4px;width:8px;height:8px;border-radius:50%;background:var(--c);
+  box-shadow:0 0 6px 2px var(--c),0 0 16px 4px var(--c)}
+.pin.dest i{left:-3px;top:-3px;width:6px;height:6px;box-shadow:0 0 6px 1px var(--c)}
+.pin.regional i{left:-5px;top:-5px;width:10px;height:10px;border-radius:2px;transform:rotate(45deg);background:transparent;border:2px solid var(--c)}
+.pin::after{content:"";position:absolute;left:-12px;top:-12px;width:24px;height:24px;border-radius:50%;border:1px solid var(--c);opacity:.0;animation:ping 2.4s ease-out infinite}
+.pin.dest::after{animation-duration:3.6s}
+.pin span{position:absolute;left:12px;top:-8px;font:500 12px/1 var(--sans);color:var(--ink);white-space:nowrap;background:rgba(4,12,17,.85);border:1px solid var(--line-hi);padding:3px 6px;opacity:0;pointer-events:none}
+@keyframes ping{0%{transform:scale(.3);opacity:.9}100%{transform:scale(1.6);opacity:0}}
+aside{background:var(--panel);border-left:1px solid var(--line);display:flex;flex-direction:column;min-height:0;backdrop-filter:blur(6px)}
+.filters{padding:14px 18px 12px;border-bottom:1px solid var(--line);display:grid;gap:10px}
+.filterbox{border:1px solid #2f9a68}
+.filterbox summary{cursor:pointer;padding:10px 12px;font:600 13px var(--sans);letter-spacing:.08em;text-transform:uppercase;list-style-position:inside;
+  color:#e6fff2;background:linear-gradient(#17573a,#0f4029);box-shadow:inset 0 1px 0 rgba(255,255,255,.12)}
+.filterbox summary:hover{background:linear-gradient(#1d6a47,#124a30)}
+.filterbox summary span{color:#bff5d8;font-weight:500;text-transform:none;letter-spacing:0}
+.filtergrid{display:grid;gap:12px;padding:4px 10px 12px}
+.searchbox input{width:100%;font:500 14px var(--sans);color:var(--ink);background:var(--chip);border:1px solid var(--line-hi);padding:8px 10px 8px 32px;
+  background-image:linear-gradient(transparent,transparent);outline:none}
+.searchbox{position:relative}
+.searchbox::before{content:"";position:absolute;left:11px;top:50%;width:9px;height:9px;margin-top:-7px;border:1.5px solid var(--muted);border-radius:50%}
+.searchbox::after{content:"";position:absolute;left:20px;top:50%;width:6px;height:1.5px;margin-top:3px;background:var(--muted);transform:rotate(45deg)}
+.searchbox input:focus{border-color:var(--accent)}
+.searchbox input::placeholder{color:var(--dim)}
+.unionhead{display:flex;align-items:center;gap:8px;margin:6px 0 4px;font-size:12.5px;color:var(--muted)}
+.unionhead b{font-weight:600;color:var(--ink)}
+.unionhead .clear{margin-left:auto;font-size:12px}
+.estbox{display:flex;gap:8px;align-items:flex-start;font-size:12.5px;color:var(--muted)}
+.reset{appearance:none;width:100%;padding:10px 12px;cursor:pointer;font:600 13px var(--sans);letter-spacing:.08em;text-transform:uppercase;
+  color:#ffe9eb;background:linear-gradient(#7a1622,#5a0f19);border:1px solid #d9455a;outline:1px solid rgba(217,69,90,.35);outline-offset:3px;
+  box-shadow:inset 0 1px 0 rgba(255,255,255,.12),0 2px 0 #2b060b}
+.reset:hover{background:linear-gradient(#8e1a28,#661220);border-color:#ff5f73}
+.reset:active{transform:translateY(1px);box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 1px 0 #2b060b}
+.reset:focus-visible{outline:2px solid #ff8a98;outline-offset:3px}
+.views{display:grid;grid-template-columns:repeat(5,1fr);border:1px solid var(--line-hi)}
+.views button{padding-left:4px!important;padding-right:4px!important}
+.abt{padding:8px 18px 18px;font-size:13.5px}
+.abt p{color:var(--muted)}
+.abt h3{margin:16px 0 4px;font-size:14px}
+.abt ul{list-style:none;padding:0;margin:4px 0 10px}
+.abt li{display:flex;gap:8px;align-items:baseline;flex-wrap:wrap;border-bottom:1px solid var(--line);padding:4px 0}
+.abt li .amt{margin-left:auto}
+.srcgrp{margin:14px 0 4px;font:600 12.5px var(--sans);color:var(--muted);text-transform:none}
+.srcrow{border-top:1px solid var(--line);padding:9px 18px;font-size:13px}
+.srcrow b{font-weight:600}
+.srcrow .meta{display:block;color:var(--muted);font-size:12px;margin-top:2px}
+.covtab{border-collapse:collapse;font-size:11.5px;margin:6px 18px 12px}
+.covtab td,.covtab th{border:1px solid var(--line);padding:3px 6px;text-align:left}
+.covtab th{color:var(--muted);font-weight:500}
+.views button{appearance:none;border:0;background:transparent;color:var(--muted);font:600 14px/1 var(--sans);padding:10px 6px;cursor:pointer}
+.views button[aria-pressed="true"]{background:rgba(64,232,255,.08);color:var(--ink);box-shadow:inset 0 -2px 0 var(--accent)}
+[hidden]{display:none!important}
+.group h2{margin:0 0 6px;font:600 12px/1 var(--sans);color:var(--muted)}
+.chips{display:flex;flex-wrap:wrap;gap:6px}
+.chip{appearance:none;border:1px solid var(--line);background:var(--chip);color:var(--ink);padding:4px 9px 4px 7px;font:500 13px/1.3 var(--sans);cursor:pointer;display:inline-flex;align-items:center;gap:6px}
 .chip[aria-pressed="false"]{opacity:.4}
-.sw{width:9px;height:9px;border-radius:50%;display:inline-block}
-.legend{position:absolute;left:14px;bottom:12px;z-index:2;background:rgba(4,12,17,.85);border:1px solid var(--line);padding:8px 10px;font-size:12px;color:var(--muted);display:flex;flex-wrap:wrap;gap:4px 12px;max-width:calc(100% - 28px)}
-.legend span{display:inline-flex;align-items:center;gap:5px}
-.zoom{position:absolute;right:14px;top:12px;z-index:2;display:flex;gap:4px}
-.zoom button{appearance:none;border:1px solid var(--line-hi);background:rgba(4,12,17,.85);color:var(--ink);width:32px;height:32px;font:600 16px var(--sans);cursor:pointer}
-select,input[type=range]{font:500 13px var(--sans);color:var(--ink);background:var(--panel2);border:1px solid var(--line);padding:5px 7px}
-label.ctl{display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--muted);background:rgba(4,12,17,.85);border:1px solid var(--line);padding:3px 8px}
-#net{position:absolute;top:0;left:0;width:100%;height:100%;display:block;cursor:grab}
-#net3d{position:absolute;top:0;left:0;width:100%;height:100%;display:none}
-.use3d #net3d{display:block}
-.use3d #net{display:none}
-#v-net:fullscreen{background:var(--bg);width:100vw;height:100vh}
-#v-net:fullscreen .stage{height:100vh}
-.nsearch{position:absolute;right:14px;top:52px;z-index:3;width:min(340px,calc(100% - 28px))}
-.nsearch input{width:100%;font:500 13.5px var(--sans);color:var(--ink);background:rgba(4,12,17,.92);border:1px solid var(--line-hi);padding:8px 10px;outline:none}
-.nsearch input:focus{border-color:var(--accent)}
-.nresults{margin-top:2px;background:var(--panel2);border:1px solid var(--line-hi);max-height:340px;overflow:auto}
-.nresults button{display:block;width:100%;text-align:left;appearance:none;border:0;border-bottom:1px solid var(--line);background:transparent;color:var(--ink);padding:7px 10px;font:500 13px var(--sans);cursor:pointer}
-.nresults button:hover,.nresults button:focus{background:rgba(64,232,255,.08);outline:none}
-.nresults .k{display:block;font-size:11.5px;color:var(--muted);font-weight:400}
-.nresults .grp{padding:5px 10px;font:600 11px var(--mono);color:var(--dim);text-transform:uppercase;letter-spacing:.06em}
-.zoom button.fs{width:auto;padding:0 10px;font-size:13px;display:inline-flex;align-items:center;gap:6px}
-.scene-tooltip:empty{display:none}
-.scene-tooltip{font:500 12.5px var(--sans)!important;color:var(--ink)!important;background:rgba(10,28,38,.92)!important;border:1px solid var(--line-hi);padding:6px 9px!important;border-radius:0!important}
-.modenote{position:absolute;right:14px;bottom:12px;z-index:2;font-size:12px;color:var(--muted);background:rgba(4,12,17,.85);border:1px solid var(--line);padding:5px 9px}
-svg text{font-family:var(--sans)}
-.node{cursor:pointer}
-.node text{fill:var(--ink);font-size:10.5px;pointer-events:none;paint-order:stroke;stroke:#000;stroke-width:3px}
-.link{stroke-opacity:.35}
-.faded{opacity:.08}
-.tip{position:fixed;z-index:20;pointer-events:none;background:var(--panel2);border:1px solid var(--line-hi);padding:7px 9px;font-size:12.5px;max-width:300px;box-shadow:0 0 18px rgba(64,232,255,.12)}
-.tip b{color:var(--accent)}
-.deal{border-top:1px solid var(--line);padding:8px 0;font-size:13px}
-.crumbs{display:flex;flex-wrap:wrap;align-items:center;gap:4px;font-size:12px;margin:0 0 10px;color:var(--dim)}
-.crumbs button{appearance:none;border:1px solid var(--line-hi);background:transparent;color:var(--accent);font:500 12px var(--sans);padding:3px 7px;cursor:pointer}
-.crumbs button:hover{background:rgba(64,232,255,.08)}
-.crumbs .todo{border:1px dashed var(--line);padding:3px 7px;color:var(--dim)}
-.crumbs .sep{color:var(--dim)}
-.step{margin:12px 0 6px;font:600 11px var(--mono);color:var(--accent);text-transform:uppercase;letter-spacing:.06em}
-.gochips{display:flex;flex-wrap:wrap;gap:5px;margin-bottom:8px}
-.gochips button{appearance:none;border:1px solid var(--line-hi);background:rgba(4,12,17,.6);color:var(--ink);font:500 12px var(--sans);padding:4px 8px;cursor:pointer}
-.gochips button:hover,.gochips button:focus{border-color:var(--accent);outline:none}
-.gochips .amt{color:var(--muted);margin-left:4px}
-.xlbtn{appearance:none;border:1px solid var(--accent);background:rgba(64,232,255,.1);color:var(--accent);font:600 13px var(--sans);padding:8px 12px;cursor:pointer;margin:10px 0 4px;display:inline-flex;gap:8px;align-items:center}
-.xlbtn:hover,.xlbtn:focus{background:rgba(64,232,255,.2);outline:none}
-details.more{border-top:1px solid var(--line);padding:6px 0}
-details.more summary{cursor:pointer;font:600 13px var(--sans);color:var(--ink);padding:4px 0}
-details.more summary .meta{font-weight:400;margin-left:6px}
-details.more label.shownet{display:flex;gap:6px;align-items:center;font-size:12px;color:var(--muted);margin:4px 0 6px;cursor:pointer}
-.deal a{color:var(--accent)}
-.meta{color:var(--muted);font-size:12px}
-.amt{font:500 12px var(--mono);color:var(--ink)}
-.bar{display:grid;grid-template-columns:minmax(100px,46%) 1fr auto;gap:8px;align-items:center;font-size:12.5px;margin:3px 0}
-.bar .track{height:9px;background:rgba(255,255,255,.05);position:relative}
+.chip .sw,.sw{width:8px;height:8px;border-radius:50%;display:inline-block}
+select{font:500 14px var(--sans);color:var(--ink);background:var(--chip);border:1px solid var(--line);padding:6px 8px;width:100%}
+.row2{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+button:focus-visible,select:focus-visible,a:focus-visible{outline:2px solid var(--focus);outline-offset:2px}
+.summary{padding:10px 18px;border-bottom:1px solid var(--line)}
+.summary .sel{display:flex;justify-content:space-between;gap:8px;align-items:baseline}
+.summary strong{font:600 22px/1.2 var(--sans);color:var(--ink);font-variant-numeric:tabular-nums}
+.summary p{margin:6px 0 0;color:var(--muted);font-size:13px}
+.clear{appearance:none;background:none;border:0;color:var(--accent);font:500 13px var(--sans);cursor:pointer;padding:0;text-decoration:underline}
+.list{overflow:auto;min-height:0;flex:1;padding:4px 0 16px;scrollbar-color:var(--line-hi) transparent}
+.deal{padding:12px 18px;border-bottom:1px solid var(--line)}
+.deal h3{margin:0;font-size:15px;font-weight:600;line-height:1.3}
+.deal .meta{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:4px;font-size:13px;color:var(--muted)}
+.flag.deleg{border-style:solid;border-color:#d8b4ff;color:#e9d6ff}
+.deal h3 .cap{font:500 12px var(--sans);color:var(--muted);white-space:nowrap}
+.deal .amt{font:500 13px var(--mono);color:var(--ink)}
+.deal .who{display:flex;align-items:center;gap:6px}
+.deal .note{font-size:12.5px;color:var(--muted);margin-top:4px}
+.deal a{color:var(--accent);font-size:13px}
+.kind{font:600 12px/1 var(--sans);margin-bottom:5px}
+.flag{font:500 11px var(--mono);border:1px dashed var(--line-hi);padding:0 5px;color:var(--muted)}
+.more{display:block;margin:12px auto;appearance:none;border:1px solid var(--line-hi);background:transparent;color:var(--accent);font:500 14px var(--sans);padding:6px 14px;cursor:pointer}
+.ana{padding:12px 18px 20px;display:grid;gap:22px}
+.ana h3{margin:0 0 4px;font:600 15px var(--sans)}
+.ana h4.sub{margin:10px 0 4px;font:600 12.5px var(--sans);color:var(--muted)}
+.ana .hint{margin:0 0 10px;font-size:12.5px;color:var(--muted)}
+.ana .seg{display:inline-flex;border:1px solid var(--line);margin-bottom:10px}
+.ana .seg button{appearance:none;border:0;background:transparent;color:var(--muted);font:500 12.5px var(--sans);padding:5px 10px;cursor:pointer}
+.ana .seg button[aria-pressed="true"]{background:rgba(64,232,255,.1);color:var(--ink)}
+.ana .substack{display:block;margin:-2px 0 10px 18px;padding-left:10px;border-left:2px solid var(--line-hi)}
+.ana .substack .seg{margin-bottom:0}
+.ana .seg button:disabled{opacity:.4;cursor:not-allowed}
+.bar{display:grid;grid-template-columns:minmax(110px,48%) 1fr auto;gap:8px;align-items:center;font-size:13px;margin:3px 0}
+.bar .lbl{white-space:nowrap;overflow:hidden;text-overflow:ellipsis;color:var(--ink)}
+.bar .track{height:10px;background:rgba(255,255,255,.04);position:relative}
 .bar .track i{position:absolute;left:0;top:0;bottom:0}
-.bar .val{font:500 11.5px var(--mono);color:var(--muted)}
-.big{font:600 24px var(--sans)}
-.matrix{overflow:auto;padding:58px 18px 18px;height:100%}
-.matrix table{border-collapse:collapse;font-size:11px}
-.matrix th{font-weight:500;color:var(--muted);white-space:nowrap;padding:2px 4px}
-.matrix th.col{height:150px;vertical-align:bottom}
-.matrix th.col div{writing-mode:vertical-rl;transform:rotate(180deg)}
-.matrix td{width:28px;height:24px;border:1px solid #0d2430;text-align:center;font:500 9.5px var(--mono);color:#fff;cursor:pointer}
-.matrix td.diag{outline:1px solid var(--line-hi)}
-.events{padding:58px 18px 18px;height:100%;overflow:auto}
-#evmain{padding-top:112px}
-.revm{display:inline-flex;margin:4px 0 8px}
-.revwrap{overflow-x:auto;margin:6px 0 4px}
-.revtab{border-collapse:collapse;font-size:12.5px;width:100%;min-width:620px}
-.revtab th,.revtab td{border-bottom:1px solid var(--line);padding:5px 8px;text-align:left;vertical-align:top}
-.revtab th{color:var(--muted);font-weight:600}
-.revtab td.amt{text-align:right;white-space:nowrap}
-.revtab a{color:var(--ink)}
-.ev{border-top:1px solid var(--line);padding:9px 0;display:grid;grid-template-columns:120px 1fr;gap:10px;font-size:13px}
-.ev .d{font:500 12px var(--mono);color:var(--muted)}
-.ev .badge{font:600 11px var(--sans);padding:1px 6px;border:1px solid var(--line-hi);margin-right:6px}
-.ev.up .badge{border-color:var(--accent);color:var(--accent)}
-.ev a{color:var(--accent);font-size:12.5px}
-.warn{font-size:12px;color:#ffc9a8;border:1px dashed #6b3a28;padding:6px 8px;margin-top:8px}
-.about{padding:24px 32px;overflow:auto;height:100%}
-.about > p,.about > ul:not(.actors),.about > h2:not(#actors){max-width:860px}
-.trgrad{display:flex;justify-content:space-between;font-size:11.5px;color:var(--muted);height:22px;align-items:flex-end;padding:0 0 4px;margin:6px 0 4px;max-width:860px;background:linear-gradient(90deg,hsl(0,70%,48%),hsl(60,70%,48%) 50%,hsl(120,70%,48%)) bottom/100% 6px no-repeat}
-.trbars{max-width:860px;margin:6px 0 8px}
-.trrow{display:grid;grid-template-columns:minmax(140px,300px) 1fr 120px;gap:10px;align-items:center;padding:4px 0;border-bottom:1px solid var(--line);font-size:13px}
-.trtrack{position:relative;height:12px;background:rgba(255,255,255,.06);border-radius:6px}
-.trfill{height:100%;border-radius:6px}
-.trbest{position:absolute;top:-3px;bottom:-3px;width:2px;background:var(--ink);opacity:.8}
-.trval{font-family:var(--mono);font-size:12.5px;text-align:right}
-@media (max-width:640px){.trrow{grid-template-columns:1fr 90px}.trtrack{grid-column:1/-1;grid-row:2}}
-.actors{list-style:none;padding:0;margin:4px 0 14px;columns:4 300px;column-gap:36px}
-.actors li{break-inside:avoid;padding:3px 0;border-bottom:1px solid var(--line);font-size:13px;display:flex;gap:8px;align-items:baseline;flex-wrap:wrap}
-.actors li .amt{margin-left:auto}
-.about p,.about li{color:var(--muted)}
-.about h2{margin-top:22px}
-@media (prefers-reduced-motion:reduce){*{transition:none!important;animation:none!important}}
-@media (max-width:900px){
-  .view{grid-template-columns:1fr;grid-template-rows:62vh auto;position:static}
-  main{overflow:auto}
+.bar .val{font:500 12px var(--mono);color:var(--muted);min-width:64px;text-align:right}
+.ov-controls{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin-bottom:10px}
+.ov-controls .full{grid-column:1/-1}
+.cols{display:grid;grid-template-columns:52px 1fr;gap:6px}
+.yaxis{display:flex;flex-direction:column;justify-content:space-between;height:200px;font:400 11px var(--mono);color:var(--dim);text-align:right}
+.plot{height:200px;display:flex;align-items:flex-end;gap:6px;border-left:1px solid var(--line-hi);border-bottom:1px solid var(--line-hi);padding:0 4px;overflow-x:auto}
+.col{flex:1 0 26px;max-width:56px;display:flex;flex-direction:column;justify-content:flex-end;height:100%}
+.col i{display:block;min-height:2px}
+.xlabels{grid-column:2;display:flex;gap:6px;padding:0 4px;overflow:hidden}
+.xlabels span{flex:1 0 26px;max-width:56px;height:88px;font-size:11px;color:var(--muted);writing-mode:vertical-rl;transform:rotate(180deg);white-space:nowrap;overflow:hidden;text-overflow:ellipsis;text-align:left}
+.ylabel{font-size:11px;color:var(--dim);margin-top:4px}
+.col{position:relative}
+.col .cnt{position:absolute;top:-16px;left:0;right:0;text-align:center;font:500 10.5px var(--mono);color:var(--muted)}
+.col i + i{border-top:1px solid rgba(0,0,0,.45)}
+.plot{padding-top:18px}
+.xlabels.sec span{height:205px;font-size:10.5px}
+.stacklegend{display:flex;flex-wrap:wrap;gap:4px 12px;margin-top:8px;font-size:11.5px;color:var(--muted)}
+.stacklegend i{display:inline-block;width:9px;height:9px;margin-right:5px;vertical-align:-1px}
+.foot{padding:10px 18px;border-top:1px solid var(--line);font-size:12px;color:var(--muted)}
+.foot summary{cursor:pointer;font-family:var(--mono);letter-spacing:.06em}
+.tip{font:13px/1.4 var(--sans);background:var(--panel-solid);color:var(--ink);border:1px solid var(--line-hi);padding:8px 10px;max-width:260px;box-shadow:0 0 18px rgba(64,232,255,.15)}
+.tip b{color:var(--accent)}
+.maptools{position:absolute;z-index:3;right:clamp(12px,2vw,24px);bottom:clamp(14px,3vh,28px);display:flex;flex-direction:column;align-items:flex-end;gap:6px;max-width:620px}
+.maptools button{appearance:none;background:rgba(4,12,17,.85);border:1px solid var(--line-hi);color:var(--ink);font:500 13px var(--sans);padding:7px 12px;cursor:pointer}
+.maptools button:hover{border-color:var(--accent)}
+.toolrow{display:flex;align-items:center;gap:10px}
+.sources{font-size:11.5px;color:var(--dim);text-align:right;max-width:360px;line-height:1.35}
+.maptools p{margin:0;font-size:12.5px;color:var(--muted);background:rgba(4,12,17,.85);border:1px solid var(--line);padding:6px 9px;text-align:right}
+.flatmap{position:absolute;top:0;right:0;bottom:0;left:0;width:100%;height:100%;cursor:grab;touch-action:none;background:var(--ocean)}
+.flatmap:active{cursor:grabbing}
+.flatmap .land{fill:var(--land);stroke:var(--border);stroke-width:.6px;vector-effect:non-scaling-stroke}
+.flatmap .land.eu{fill:var(--land-eu)}
+.flatmap .land.waemu{fill:var(--land-waemu);stroke:var(--waemu-line);stroke-width:1.2px;cursor:pointer}
+.flatmap .land.cemac{fill:var(--land-cemac);stroke:var(--cemac-line);stroke-width:1.2px;cursor:pointer}
+.flatmap .arc{fill:none;stroke-linecap:round;stroke-dasharray:0 7;vector-effect:non-scaling-stroke;opacity:.9;cursor:pointer;animation:flow 14s linear infinite}
+.flatmap .arc.sparse{stroke-dasharray:0 13;animation-duration:26s}
+.flatmap .cname{fill:#ffe2b0;font:600 13px var(--sans);text-anchor:middle;paint-order:stroke;stroke:#000;stroke-width:3px;pointer-events:none}
+@keyframes flow{to{stroke-dashoffset:-70}}
+.flatmap .reveal{fill:none;stroke:#fff;stroke-width:40px;stroke-dasharray:1 1;stroke-dashoffset:1;animation:reveal 14s linear forwards}
+@keyframes reveal{to{stroke-dashoffset:0}}
+.pinlayer{position:absolute;top:0;right:0;bottom:0;left:0;pointer-events:none;overflow:hidden}
+.pinlayer .pin{position:absolute;left:0;top:0}
+@media (prefers-reduced-motion:reduce){.pin::after,.flatmap .arc{animation:none}}
+@media (max-width:860px){
+  .app{grid-template-columns:1fr;grid-template-rows:64vh auto;height:auto}
+  .resizer{display:none}
+  .stage{height:64vh}
   aside{border-left:0;border-top:1px solid var(--line)}
-  nav{margin-left:0}
+  .list{overflow:visible}
+  .readout,.legend{display:none}
+  .title p{display:none}
+  .legend{font-size:12px}
 }
 </style>
 </head>
 <body>
-<noscript><p style="padding:24px">This tracker needs JavaScript to draw the network.</p></noscript>
-<header>
-  <div><div class="code">EU-CFA network tracker</div><h1>European public finance in the CFA franc zone: network, overlap, events</h1></div>
-  <nav aria-label="Views">
-    <button data-v="net" aria-pressed="true">Network</button><button data-v="ovl" aria-pressed="false">Overlap</button>
-    <button data-v="abt" aria-pressed="false">About</button><button data-v="evt" aria-pressed="false">Events</button><button data-v="src" aria-pressed="false">Sources</button>
-  </nav>
-</header>
-<main>
-  <section class="view" id="v-net">
-    <div class="stage" id="netstage">
-      <div class="tools" id="layers"></div>
-      <div class="zoom"><button id="zin" aria-label="Zoom in">+</button><button id="zout" aria-label="Zoom out">−</button><button id="zreset" aria-label="Reset view">↺</button>
-        <button id="fs" class="fs" aria-label="Full screen" title="Full screen (Esc to leave)"><svg width="14" height="14" viewBox="0 0 14 14" aria-hidden="true"><path d="M1 5V1h4M9 1h4v4M13 9v4H9M5 13H1V9" fill="none" stroke="currentColor" stroke-width="1.6"/></svg><span>Full screen</span></button></div>
-      <div class="nsearch"><input id="nsearch" type="search" placeholder="Search an actor or a deal" autocomplete="off" aria-label="Search an actor, an institution or a deal"><div id="nresults" class="nresults" hidden></div></div>
-      <svg id="net" role="img" aria-label="Network of European public financial institutions, countries, sectors and agencies"></svg>
-      <div id="net3d" aria-label="Three-dimensional network: drag to rotate, scroll to zoom"></div>
-      <div class="modenote" id="modenote" hidden></div>
-      <div class="legend" id="netlegend"></div>
+<noscript><p style="padding:24px;font-size:16px">This tracker needs JavaScript to show the map and the deal list. Please enable JavaScript in your browser settings and reload the page.</p></noscript>
+<div class="app">
+  <section class="stage" aria-label="Interactive globe">
+    <div id="globe"></div>
+    <div class="hud title" style="position:absolute">
+      <p class="code">Franc Zone tracker</p>
+      <h1>European Public Investment in the Franc Zone</h1>
+      <p>Where EU institutions and member states' development banks, DFIs, promotional banks and export credit agencies invest in the Franc Zone's 14 countries (WAEMU in West Africa, CEMAC in Central Africa), and the Team Europe programmes they run there. Click a line, a country or a capital.</p>
     </div>
-    <aside id="netpanel"></aside>
+    <div class="hud readout bracket" aria-hidden="true">
+      <div>Records: <b id="r-rec"></b></div>
+      <div class="r-total">Total: <b id="r-total"></b> since implementation of XOF/XAF–Euro peg</div>
+      <div class="r-small" id="r-und"></div>
+      <div class="r-small" id="r-oth"></div>
+      <div class="r-small" id="r-reg"></div>
+      <div class="r-small">Data sync <span id="r-sync"></span></div>
+    </div>
+    <div class="hud legend bracket" id="legend" aria-label="Legend"></div>
+    <div class="maptools"><div class="toolrow"><span class="sources" id="sources"></span><button type="button" id="modebtn">Switch to 2D map</button></div><p id="mapnotice" hidden></p></div>
   </section>
-  <section class="view" id="v-ovl" hidden>
-    <div class="stage"><div class="tools"><label class="ctl">Measure <select id="ovm"><option value="jac" selected>Overlap %</option><option value="co">Co-financed projects</option></select></label><label class="ctl">Order <select id="ovo"><option value="avg" selected>Average overlap (highest first)</option><option value="size">Size (largest first)</option></select></label><label class="ctl">Institutions shown <select id="ovn"><option>12</option><option>18</option><option selected>24</option></select></label>
-      </div><div class="matrix" id="matrix"></div></div>
-    <aside id="ovlpanel"></aside>
-  </section>
-  <section class="view" id="v-evt" hidden>
-    <div class="stage"><div class="tools" id="evtools"></div><div class="events" id="evmain"></div></div>
-    <aside id="evpanel"></aside>
-  </section>
-  <section class="view" id="v-src" hidden><div class="about" id="sources" style="grid-column:1/-1;max-width:1000px"></div></section>
-  <section class="view" id="v-abt" hidden><div class="about" id="about" style="grid-column:1/-1"></div></section>
-</main>
-<div class="tip" id="tip" hidden></div>
-<script>/*__D3__*/</script>
-<script>/*__THREE__*/</script>
-<script>/*__FG3D__*/</script>
-<script>const DATA = /*__DATA__*/null;</script>
+  <div class="resizer" id="resizer" role="separator" aria-orientation="vertical" aria-label="Drag to resize the side panel" tabindex="0"></div>
+  <aside>
+    <div class="filters">
+      <div class="views" role="group" aria-label="What to show">
+        <button type="button" data-view="inv" aria-pressed="true">Investments</button>
+        <button type="button" data-view="prog" aria-pressed="false">Programmes</button>
+        <button type="button" data-view="ana" aria-pressed="false">Analysis</button>
+        <button type="button" data-view="src" aria-pressed="false">Sources</button>
+        <button type="button" data-view="abt" aria-pressed="false">About</button>
+      </div>
+      <details class="filterbox" id="filterbox"><summary>Filters <span id="fcount"></span></summary><div class="filtergrid">
+      <div id="inv-filters">
+        <div class="group"><h2>Institution type</h2><div class="chips" id="f-type"></div></div>
+        <div class="row2" style="margin-top:12px">
+          <div class="group"><h2><label for="f-ms">Member state</label></h2><select id="f-ms"></select></div>
+          <div class="group"><h2><label for="f-inst">Institution</label></h2><select id="f-inst"></select></div>
+        </div>
+      </div>
+      <div id="prog-filters" hidden>
+        <div class="group"><h2>Programme kind</h2><div class="chips" id="f-kind"></div></div>
+        <div class="group" style="margin-top:12px"><h2><label for="f-part">Participant</label></h2><select id="f-part"></select></div>
+      </div>
+      <div class="group"><h2>Recipient country</h2><div id="f-cc"></div></div>
+      <div class="group"><h2><label for="f-cap">Jump to a capital</label></h2><select id="f-cap"></select></div>
+      <div class="row2" id="inv-filters-2">
+        <div class="group"><h2><label for="f-ins">Instrument</label></h2><select id="f-ins"></select></div>
+        <div class="group"><h2><label for="f-yr">Signed or started since</label></h2><select id="f-yr"></select></div>
+      </div>
+      <label class="estbox" id="est-wrap" hidden><input type="checkbox" id="f-est" checked> Include estimated amounts (equal splits of multi-country deals, published amount bands)</label>
+      </div></details>
+      <button type="button" class="reset" id="reset">Reset all filters</button>
+      <div class="searchbox"><input type="search" id="q" placeholder="Search deals by name, client or institution" aria-label="Search deals" autocomplete="off"></div>
+    </div>
+    <div class="summary" aria-live="polite">
+      <div class="sel"><strong id="s-total">–</strong></div>
+      <p id="s-text"></p>
+    </div>
+    <div class="list" id="list"></div>
+    <div class="foot">
+      <details><summary>About the data</summary>
+        <p>Coverage: the 14 Franc Zone countries of the WAEMU (Benin, Burkina Faso, Côte d'Ivoire, Guinea-Bissau, Mali, Niger, Senegal, Togo) and the CEMAC (Cameroon, Central African Republic, Chad, Republic of the Congo, Equatorial Guinea, Gabon). The Comoros are not included. "Congo" always means the Republic of the Congo (Brazzaville), never the Democratic Republic of the Congo. Both CFA francs (XOF and XAF) have been pegged to the euro since 1 January 1999, and the tracker covers operations from that date. Operations through the unions' own institutions (BOAD, BCEAO, the WAEMU Commission; BDEAC, BEAC, the CEMAC Commission) are counted "WAEMU-wide" or "CEMAC-wide". Wider regional programmes (West Africa, Central Africa, Sub-Saharan Africa, Africa-wide) are shown separately in Analysis and never added to Franc Zone totals. The Council of Europe Development Bank is not included: it lends only to its European member states. Data updated <span id="gen"></span>. If the globe does not appear on your device, use the "Switch to 2D map" button. Data refreshes on the 1st of every month at the same address. Amounts are commitments in euros. Multi-country deals without published country shares are split equally and marked as estimates. Regional deals that only mention a WAEMU country are listed but not counted in totals. Arcs end at each country's capital.</p>
+        <p>The header total counts investment and development finance, including World Bank-managed trust funds financed only by European donors. EU humanitarian aid (DG ECHO) and EU foreign-policy instruments are shown on the map and in the lists, but kept out of that total; World Bank trust funds with non-European co-donors are listed without an amount, since the European share is not published. EU money that AFD implements on the EU's behalf is counted once, under the European Commission.</p>
+        <p id="gaps"></p>
+      </details>
+    </div>
+  </aside>
+</div>
+<script>/*__LIB_TOPOJSON__*/</script>
+<script>/*__LIB_GLOBE__*/</script>
+<script>
+const DATA = /*__DATA__*/null;
+const WORLD = /*__WORLD__*/null;
+</script>
 <script>
 (() => {
-const D = DATA, $ = s => document.querySelector(s);
-const HAS_WEBGL = (() => { try { const c = document.createElement("canvas"); return !!(window.WebGLRenderingContext && (c.getContext("webgl2") || c.getContext("webgl"))); } catch (e) { return false; } })();
-const USE3D = HAS_WEBGL && typeof ForceGraph3D === "function" && typeof THREE !== "undefined";
-
+const TYPES = [
+  ["DFI","DFI","--t-dfi"], ["Bilateral development bank","Development bank","--t-bdb"],
+  ["NPB","Promotional bank","--t-npb"], ["ECA","Export credit agency","--t-eca"],
+  ["EU institution","EU institution","--t-eu"], ["Multilateral","Multilateral (EBRD)","--t-mdb"],
+  ["Humanitarian aid","EU humanitarian aid","--t-hum"], ["Foreign policy instrument","EU foreign policy","--t-fpi"],
+  ["World Bank trust fund","World Bank trust funds (EU-financed)","--t-wbtf"]];
+const NON_INVESTMENT = new Set(["Humanitarian aid", "Foreign policy instrument"]);  // World Bank trust funds (EU-financed) are shown and counted
+const KINDS = [["Team Europe Initiative","Team Europe Initiative","--k-tei"],
+  ["EU-Africa Infrastructure Trust Fund","EU-Africa Infrastructure Trust Fund","--k-aitf"], ["Global Gateway flagship","Global Gateway flagship","--k-gg"],
+  ["EU country envelope","EU country envelope","--k-env"], ["Energy transition partnership","Energy transition partnership","--k-part"],
+  ["National programme","National programme","--k-nat"], ["EU guarantee (EFSD+)","EU guarantee (EFSD+)","--k-efsd"]];
+const MS = {FR:"France",DE:"Germany",NL:"Netherlands",BE:"Belgium",FI:"Finland",DK:"Denmark",SE:"Sweden",
+  AT:"Austria",ES:"Spain",IT:"Italy",PT:"Portugal",PL:"Poland",EU:"EU institution",INT:"International (EBRD)",NONEU:"Non-EU",
+  CZ:"Czechia",SK:"Slovakia",HR:"Croatia",GR:"Greece",SI:"Slovenia",HU:"Hungary",RO:"Romania",BG:"Bulgaria",EE:"Estonia",LV:"Latvia",
+  LT:"Lithuania",IE:"Ireland",LU:"Luxembourg",WBTF:"World Bank trust funds (European donors)"};
+const SHORT = {"eu-intpa":"European Commission",afd:"AFD",proparco:"Proparco","kfw-db":"KfW",deg:"DEG",fmo:"FMO","invest-intl":"Invest International",
+  dggf:"DGGF",bio:"BIO",finnfund:"Finnfund",ifu:"IFU","atradius-dsb":"Atradius DSB",eib:"EIB",ebrd:"EBRD",bgk:"BGK",kuke:"KUKE","eu-eutf":"EU Trust Fund for Africa","edfi-mc":"ElectriFI / AgriFI","eu-echo":"EU humanitarian aid (ECHO)",
+  "eu-fpi":"EU Foreign Policy Instruments","wbtf":"World Bank trust funds","eu-blending":"EU blending grants","eu-aitf":"EU-AITF",cofides:"COFIDES",swedfund:"Swedfund",
+  sace:"SACE",cdp:"CDP",eifo:"EIFO",credendo:"Credendo","bpifrance-ae":"Bpifrance Assurance Export",worldbank:"World Bank",ifc:"IFC",
+  afdb:"AfDB Group",aiib:"AIIB"};
+// Official capitals: arcs end here
+const CAPITALS = {BJ:["Porto-Novo",6.497,2.605],BF:["Ouagadougou",12.371,-1.520],CI:["Yamoussoukro",6.827,-5.289],GW:["Bissau",11.864,-15.598],
+  ML:["Bamako",12.639,-8.003],NE:["Niamey",13.512,2.112],SN:["Dakar",14.716,-17.467],TG:["Lomé",6.131,1.222],
+  CM:["Yaoundé",3.848,11.502],CF:["Bangui",4.394,18.558],TD:["N'Djamena",12.134,15.056],CG:["Brazzaville",-4.263,15.242],
+  GQ:["Malabo",3.755,8.774],GA:["Libreville",0.416,9.467],
+  XW:["WAEMU-wide",14.2,-3.6],XC:["CEMAC-wide",2.4,15.6]};  // union-wide operations (BOAD, BCEAO, BDEAC, BEAC, union commissions)
+// Franc Zone countries by numeric ISO code (shapes on the map); the union decides the colour
+const WAEMU_NUM = {"204":"BJ","854":"BF","384":"CI","624":"GW","466":"ML","562":"NE","686":"SN","768":"TG",
+  "120":"CM","140":"CF","148":"TD","178":"CG","226":"GQ","266":"GA"};
+const unionOf = cc => (DATA.countries[cc] && DATA.countries[cc].union) || "WAEMU";
+const fzVar = (cc, kind) => unionOf(cc) === "CEMAC" ? (kind === "line" ? "--cemac-line" : "--land-cemac") : (kind === "line" ? "--waemu-line" : "--land-waemu");
+const EU_NUM = new Set(["040","056","100","191","196","203","208","233","246","250","276","300","348","372","380","428","440","442","470","528","616","620","642","703","705","724","752"]);
 const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const typeVar = Object.fromEntries(TYPES.map(t => [t[0], t[2]]));
+const kindVar = Object.fromEntries(KINDS.map(k => [k[0], k[2]]));
+const INST = Object.fromEntries(DATA.institutions.map(i => [i.institution_id, i]));
+const INV = Object.fromEntries(DATA.investments.map(i => [i.investment_id, i]));
+const PROG = DATA.programmes || [], PLACES = DATA.places || {};
+const withData = new Set(DATA.investments.map(i => i.institution_id));
+const fmt = v => v >= 1e9 ? "€" + (v/1e9).toFixed(1) + " bn" : v >= 1e6 ? "€" + (v/1e6).toFixed(v >= 1e8 ? 0 : 1) + " m" : v >= 1e3 ? "€" + Math.round(v/1e3) + " k" : "€" + Math.round(v);
 const esc = s => String(s == null ? "" : s).replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
-const fmt = v => v >= 1e9 ? "€" + (v/1e9).toFixed(1) + " bn" : v >= 1e6 ? "€" + (v/1e6).toFixed(v >= 1e8 ? 0 : 1) + " m" : v >= 1e3 ? "€" + Math.round(v/1e3) + " k" : "€" + Math.round(v || 0);
-const reduce = matchMedia("(prefers-reduced-motion: reduce)").matches;
-const TYPEVAR = {"DFI":"--t-dfi","Bilateral development bank":"--t-bdb","NPB":"--t-npb","ECA":"--t-eca","EU institution":"--t-eu","World Bank trust fund":"--t-wbtf","Multilateral":"--t-mdb"};
-const TYPELABEL = {"DFI":"DFI","Bilateral development bank":"Development bank","NPB":"Promotional bank","ECA":"Export credit agency","EU institution":"EU institution","World Bank trust fund":"World Bank trust fund (EU-financed)","Multilateral":"EBRD (EU-majority multilateral)"};
-const instName = id => (D.inst[id] || {}).n || id;
-const tip = $("#tip");
-function showTip(e, html) { tip.innerHTML = html; tip.hidden = false; tip.style.left = Math.min(e.clientX + 14, innerWidth - 320) + "px"; tip.style.top = (e.clientY + 14) + "px"; }
-function hideTip() { tip.hidden = true; }
+const plain = s => s.normalize("NFD").replace(/[\u0300-\u036f]/g, "");  // the globe's 3D font has no accents
+const rgba = (hex, a) => { const h = hex.replace("#",""); const n = parseInt(h.length === 3 ? h.split("").map(x => x+x).join("") : h, 16);
+  return `rgba(${n>>16&255},${n>>8&255},${n&255},${a})`; };
+const reduceMotion = matchMedia("(prefers-reduced-motion: reduce)").matches;
+const partName = p => (PLACES[p] && PLACES[p].name) || p;
+const ccName = cc => DATA.countries[cc].name;
 
-// ---------- views
-document.querySelectorAll("nav button").forEach(b => b.onclick = () => {
-  document.querySelectorAll("nav button").forEach(x => x.setAttribute("aria-pressed", x === b));
-  ["net","ovl","evt","src","abt"].forEach(v => $("#v-" + v).hidden = v !== b.dataset.v);
-  if (b.dataset.v === "ovl") drawMatrix(); if (b.dataset.v === "evt") drawEvents();
+const defaultTypes = () => new Set(TYPES.map(t => t[0]).filter(k => !NON_INVESTMENT.has(k)));
+const state = {view:"inv", types:defaultTypes(), kinds:new Set(KINDS.map(k => k[0])), part:"", ms:"", inst:"",
+  cc:new Set(Object.keys(DATA.countries)), ins:"", yr:"", focus:null, shown:40,
+  est:true, donorBy:"inst", ovMode:"sector", ovCC:"", ovSector:"", q:"", ovStack:"inst"};
+const norm = s => String(s == null ? "" : s).normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
+let qTimer = null;
+document.getElementById("q").addEventListener("input", e => {
+  clearTimeout(qTimer);
+  qTimer = setTimeout(() => { state.q = norm(e.target.value.trim()); state.focus = null; update(); }, 200);
 });
 
-// ---------- NETWORK
-const KIND = {institution:{c:t => css(TYPEVAR[t] || "--t-dfi"), label:"Institution"}, country:{c:(t,u) => css(u === "CEMAC" ? "--cemac" : "--waemu"), label:"Country"},
-  memberstate:{c:() => css("--k-ms"), label:"Member state"}, sector:{c:() => css("--k-sec"), label:"Sector"}, agency:{c:() => css("--k-ag"), label:"Implementing agency (EU funds)"},
-  framework:{c:() => css("--k-fw"), label:"Framework (no amounts)"}, contractor:{c:() => css("--k-ct"), label:"Contractor (European firm)"}};
-const layers = {memberstate:true, sector:false, agency:false, framework:false, contractor:false};
-const typeOn = Object.fromEntries(Object.keys(TYPEVAR).map(t => [t, true]));
-const lay = $("#layers");
-function chip(label, color, on, fn, key) { const b = document.createElement("button"); b.className = "chip"; if (key) b.dataset.key = key; b.setAttribute("aria-pressed", on);
-  b.innerHTML = `<span class="sw" style="background:${color}"></span>${label}`; b.onclick = () => { fn(); b.setAttribute("aria-pressed", b.getAttribute("aria-pressed") !== "true"); }; lay.append(b); }
-Object.keys(TYPEVAR).forEach(t => chip(TYPELABEL[t], css(TYPEVAR[t]), true, () => { typeOn[t] = !typeOn[t]; buildGraph(); }, "t:" + t));
-[["memberstate","Member states"],["agency","Implementing agencies"],["sector","Sectors"],["framework","Frameworks"]].forEach(([k,l]) =>
-  chip(l, KIND[k].c(), layers[k], () => { layers[k] = !layers[k]; buildGraph(); }, "l:" + k));
-const minWrap = document.createElement("label"); minWrap.className = "ctl";
-minWrap.innerHTML = `Since <select id="since"><option value="0" selected>All years (1999 onward)</option>${Array.from({length: new Date().getFullYear() - 1998}, (_, i) => 1999 + i).map(y => `<option value="${y}">${y}</option>`).join("")}</select>`;
-lay.append(minWrap); $("#since").onchange = e => { SINCE = +e.target.value; buildGraph(); refreshPanel(); };
-const payWrap = document.createElement("label"); payWrap.className = "ctl";
-payWrap.innerHTML = `Contractors <select id="cpay"><option value="none" selected>None</option><option value="all">All contracts</option><option value="eu">Paid with European public money</option><option value="other">Paid with other funds</option></select>`;
-lay.append(payWrap);
-$("#cpay").onchange = e => {
-  const v = e.target.value;
-  if (v === "none") { CPAY = "all"; layers.contractor = false; setChip("l:contractor", false); }   // hide the contractors
-  else { CPAY = v; if (!layers.contractor) { layers.contractor = true; setChip("l:contractor", true); } }
-  buildGraph(); refreshPanel();
+// ---------- controls
+function chipGroup(el, list, set) {
+  list.forEach(([k,label,v]) => {
+    const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.setAttribute("aria-pressed", String(set.has(k)));
+    b.innerHTML = `<span class="sw" style="background:var(${v});color:var(${v})"></span>${label}`;
+    b.onclick = () => { set.has(k) ? set.delete(k) : set.add(k); b.setAttribute("aria-pressed", set.has(k)); state.focus = null; update(); };
+    el.append(b);
+  });
+}
+chipGroup(document.getElementById("f-type"), TYPES, state.types);
+chipGroup(document.getElementById("f-kind"), KINDS, state.kinds);
+const fCC = document.getElementById("f-cc");
+for (const un of ["WAEMU", "CEMAC"]) {
+  const members = Object.entries(DATA.countries).filter(([cc]) => unionOf(cc) === un);
+  if (!members.length) continue;
+  const head = document.createElement("div"); head.className = "unionhead";
+  head.innerHTML = `<span class="sw" style="background:var(${un === "CEMAC" ? "--cemac-line" : "--waemu-line"})"></span><b>${un}</b>`;
+  const tog = document.createElement("button"); tog.type = "button"; tog.className = "clear"; tog.textContent = "All / none";
+  tog.onclick = () => {
+    const allOn = members.every(([cc]) => state.cc.has(cc));
+    members.forEach(([cc]) => allOn ? state.cc.delete(cc) : state.cc.add(cc));
+    fCC.querySelectorAll(`.chip[data-union="${un}"]`).forEach(c => c.setAttribute("aria-pressed", state.cc.has(c.dataset.cc)));
+    state.focus = null; update();
+  };
+  head.append(tog); fCC.append(head);
+  const row = document.createElement("div"); row.className = "chips"; fCC.append(row);
+  members.forEach(([cc, c]) => {
+    const b = document.createElement("button"); b.className = "chip"; b.type = "button"; b.dataset.cc = cc; b.dataset.union = un;
+    b.setAttribute("aria-pressed", "true"); b.textContent = c.name;
+    b.onclick = () => { state.cc.has(cc) ? state.cc.delete(cc) : state.cc.add(cc); b.setAttribute("aria-pressed", state.cc.has(cc)); state.focus = null; update(); };
+    row.append(b);
+  });
+}
+function opts(el, list, all) { el.innerHTML = `<option value="">${all}</option>` + list.map(([v,l]) => `<option value="${esc(v)}">${esc(l)}</option>`).join(""); }
+const covered = DATA.institutions.filter(i => withData.has(i.institution_id));
+opts(document.getElementById("f-ms"), [...new Set(covered.map(i => i.member_state))].map(m => [m, MS[m] || m]), "All");
+opts(document.getElementById("f-inst"), covered.map(i => [i.institution_id, SHORT[i.institution_id] || i.name]), "All");
+opts(document.getElementById("f-ins"), [...new Set(DATA.investments.map(i => i.instrument))].sort().map(x => [x,x]), "All");
+const years = [...new Set(DATA.investments.map(i => i.year).filter(Boolean))].sort();
+opts(document.getElementById("f-yr"), Array.from({length: new Date().getFullYear() - 1998}, (_, i) => 1999 + i).map(y => [y, String(y)]), "Any year (since 1999)");
+const parts = [...new Set(PROG.flatMap(p => p.participants))].filter(p => PLACES[p]).sort((a,b) => partName(a).localeCompare(partName(b)));
+opts(document.getElementById("f-part"), parts.map(p => [p, partName(p)]), "All");
+opts(document.getElementById("f-cap"), Object.entries(CAPITALS).map(([cc,[city]]) => [cc, `${city}, ${DATA.countries[cc].name}`]), "Choose a capital");
+document.getElementById("f-cap").onchange = e => {
+  const cc = e.target.value; if (!cc) return;
+  const [, lat, lng] = CAPITALS[cc];
+  R.focusOn(lat, lng);
+  state.focus = {cc}; update(); e.target.value = "";
 };
-// number of contractors behind each choice, for the chosen period
-function updateCpayCounts() {
-  const sets = {all: new Set(), eu: new Set(), other: new Set()};
-  for (const c of (D.contracts || [])) {
-    const yr = +String(c.d || "").slice(0, 4); if (SINCE && (!yr || yr < SINCE)) continue;
-    for (const [g] of (c.g || [])) { const x = xkey(g); sets.all.add(x); sets[c.eu ? "eu" : "other"].add(x); }
-  }
-  const L = {all: "All contracts", eu: "Paid with European public money", other: "Paid with other funds"};
-  document.querySelectorAll("#cpay option").forEach(o => { if (sets[o.value]) o.textContent = `${L[o.value]} (${sets[o.value].size})`; });
-}
-// the right-hand panel always shows the chosen period: an actor's figures are recalculated, a deal stays as it is
-function refreshPanel() {
-  if (dealFocus) return;                                   // a deal's own amount does not depend on the period
-  if (PATH.inst && PATH.country && selected === PATH.country) { const x = drillData(); pathFocus = {inst: PATH.inst, keep: drillKeep(x)}; drillPanel(x); return; }
-  if (selected && nodeById[selected]) showPanel(nodeById[selected]); else netIntro();
-}
-$("#netlegend").innerHTML = Object.entries(KIND).map(([k,v]) => `<span><i class="sw" style="background:${k === "country" ? css("--waemu") : v.c()}"></i>${v.label}</span>`).join("") +
-  (USE3D ? `<span>Drag to rotate, scroll to zoom, hover to light up an actor, click for details. Grey lines: amount not published. Sand lines: contracts paid by national budgets or World Bank credits, not European public money.</span>` : `<span>Size and line width follow euros. Drag a dot to pin it, double-click to release.</span>`);
-
-const svg = d3.select("#net"), g = svg.append("g"), gl = g.append("g"), gn = g.append("g");
-const zoom = d3.zoom().scaleExtent([0.2, 6]).on("zoom", e => g.attr("transform", e.transform));
-svg.call(zoom).on("dblclick.zoom", null);
-const cam = f => { const p = G3.cameraPosition(); G3.cameraPosition({x: p.x * f, y: p.y * f, z: p.z * f}, undefined, reduce ? 0 : 400); };
-$("#zin").onclick = () => USE3D && G3 ? cam(0.72) : svg.transition().duration(reduce ? 0 : 250).call(zoom.scaleBy, 1.4);
-$("#zout").onclick = () => USE3D && G3 ? cam(1.38) : svg.transition().duration(reduce ? 0 : 250).call(zoom.scaleBy, 1 / 1.4);
-$("#zreset").onclick = () => USE3D && G3 ? G3.zoomToFit(reduce ? 0 : 800, 30) : svg.transition().duration(reduce ? 0 : 250).call(zoom.transform, d3.zoomIdentity);
-let sim = null, selected = null, focusCountry = null;
-// ---------- 3D nebula (falls back to the 2D network when the computer cannot draw 3D)
-if (USE3D) $("#netstage").classList.add("use3d");
-else { $("#modenote").hidden = false; $("#modenote").textContent = "This computer cannot draw the 3D view, so the 2D network is shown."; }
-let G3 = null, hovered = null, nbrs = new Set(), hotLinks = new Set();
-// left to right: (1) member states and EU institutions, (2) national public financial institutions, (3) countries, (4) a clicked country's sectors;
-// implementing agencies float above, frameworks below
-const GROUP_POS = {owners: [-520, 0, 0], pfi: [0, 0, 0], country: [520, 0, 0], sector: [900, 0, 0], agency: [-260, 480, 0], framework: [0, -480, 0], contractor: [260, -500, 0]};
-const GROUP_COL = {owners: "#e8d27a", pfi: "#3a8cff", country: "#ffb648", sector: "#3fd9b0", agency: "#b77dff", framework: "#7f98aa", contractor: "#ff8a52"};
-function groupOf(d) {
-  if (d.k === "memberstate" || (d.k === "institution" && d.t === "EU institution")) return "owners";
-  if (d.k === "institution") return "pfi";
-  return d.k;
-}
-function glowTexture() {
-  const c = document.createElement("canvas"); c.width = c.height = 128; const g = c.getContext("2d");
-  const gr = g.createRadialGradient(64, 64, 0, 64, 64, 64);
-  gr.addColorStop(0, "rgba(255,255,255,1)"); gr.addColorStop(0.18, "rgba(255,255,255,.7)"); gr.addColorStop(0.45, "rgba(255,255,255,.18)"); gr.addColorStop(1, "rgba(255,255,255,0)");
-  g.fillStyle = gr; g.fillRect(0, 0, 128, 128); return new THREE.CanvasTexture(c);
-}
-let GLOW = null;
-function textSprite(text, color) {
-  const c = document.createElement("canvas"), g = c.getContext("2d"), fs = 44;
-  g.font = `600 ${fs}px IBM Plex Sans, Segoe UI, sans-serif`; const w = Math.ceil(g.measureText(text).width) + 24;
-  c.width = w; c.height = fs + 22; g.font = `600 ${fs}px IBM Plex Sans, Segoe UI, sans-serif`;
-  g.lineWidth = 8; g.strokeStyle = "rgba(0,0,0,.85)"; g.strokeText(text, 12, fs); g.fillStyle = color; g.fillText(text, 12, fs);
-  const s = new THREE.Sprite(new THREE.SpriteMaterial({map: new THREE.CanvasTexture(c), transparent: true, depthWrite: false}));
-  s.scale.set(c.width / 3.6, c.height / 3.6, 1); return s;
-}
-function shellForce(alpha) {  // pulls each actor towards the centre of its group's cloud
-  for (const n of shellForce.nodes || []) {
-    const [tx, ty, tz] = GROUP_POS[groupOf(n)] || [0, 0, 0];
-    n.vx += (tx - (n.x || 0)) * alpha * 0.22;
-    n.vy += (ty - (n.y || 0)) * alpha * 0.018;
-    n.vz += (tz - (n.z || 0)) * alpha * 0.018;
-  }
-}
-shellForce.initialize = ns => { shellForce.nodes = ns; };
-const CLOUDS = {};
-function nodeColor(d) { return d.k === "framework" ? css("--k-fw") : KIND[d.k].c(d.t, d.u); }
-function render3D(nodes, ls, rn, labelled) {
-  if (!GLOW) GLOW = glowTexture();
-  const el = $("#net3d"), stage = $("#netstage");
-  const prev = G3 ? Object.fromEntries(G3.graphData().nodes.map(n => [n.id, n])) : {};
-  nodes.forEach(n => { const p = prev[n.id]; if (p && p.x !== undefined) { n.x = n.fx = p.x; n.y = n.fy = p.y; n.z = n.fz = p.z; } });
-  const hub = nodes.filter(n => groupOf(n) === "pfi").sort((a, b) => b.v - a.v)[0];   // the largest national institution (AFD) sits at the centre
-  if (hub) { const [cx, cy, cz] = GROUP_POS.pfi; hub.x = hub.fx = cx; hub.y = hub.fy = cy; hub.z = hub.fz = cz; }
-  ls.forEach(l => { const s = nodeById[l.source], t = nodeById[l.target]; l.col = (l.others && l.others >= l.v) ? "#d7a86e" : l.co ? "#f2e6ff" : (!l.v && !l.cs && !(t && t.k === "framework") && !(s && s.k === "memberstate" && t && t.k === "agency")) ? "#7f8c96" : l.cs ? css("--k-sec") : s && s.k === "institution" ? KIND.institution.c(s.t) : (s && s.k === "memberstate" && t && t.k === "agency") ? css("--k-ag") : "#6f8f9c"; });
-  if (!G3) {
-    G3 = ForceGraph3D({controlType: "orbit"})(el)
-      .backgroundColor("#02060b").showNavInfo(false)
-      .nodeThreeObject(d => {
-        const col = nodeColor(d), size = Math.max(2.2, rn(d) * 1.3), grp = new THREE.Group();
-        const glow = new THREE.Sprite(new THREE.SpriteMaterial({map: GLOW, color: col, transparent: true, opacity: 0.7, blending: THREE.AdditiveBlending, depthWrite: false}));
-        glow.scale.set(size * 4, size * 4, 1);
-        const core = new THREE.Mesh(new THREE.SphereGeometry(size * 0.42, 18, 14), new THREE.MeshBasicMaterial({color: col, transparent: true, opacity: 0.95}));
-        grp.add(glow); grp.add(core);
-        if (labelled(d)) { const s = textSprite(d.k === "institution" ? shortName(d.l) : d.l.length > 30 ? d.l.slice(0, 28) + "…" : d.l, "#e9f8ff"); s.position.set(0, size * 1.1 + 4, 0); grp.add(s); d.__label = s; }
-        d.__glow = glow; d.__core = core; d.__size = size; return grp;
-      })
-      .nodeLabel(d => `<b>${esc(d.l)}</b><br>${esc(KIND[d.k].label)}${d.v ? "<br>" + fmt(d.v) + " in the Franc Zone" : ""}`)
-      .linkColor(l => l.col).linkOpacity(0.2).linkWidth(l => hotLinks.has(l) ? 0.9 : 0)
-      .linkVisibility(l => !hovered || hotLinks.has(l))
-      .linkDirectionalParticles(l => (!reduce && hotLinks.has(l)) ? 3 : 0).linkDirectionalParticleWidth(1.8).linkDirectionalParticleSpeed(0.007)
-      .onNodeHover(n => { el.style.cursor = n ? "pointer" : "grab"; setHover(n); })
-      .onNodeClick(n => clickNode(n))
-      .onBackgroundClick(() => { resetPath(); selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; setHover(null); if (had) buildGraph(); netIntro(); })
-      .d3Force("shell", shellForce).d3VelocityDecay(0.35).cooldownTicks(reduce ? 0 : 300);
-    G3.d3Force("charge").strength(-260).distanceMax(300);
-    G3.d3Force("link").distance(120).strength(0.004);
-    // a faint star field for the nebula look
-    const pts = [], N = 2200;
-    for (let i = 0; i < N; i++) { const r = 900 + Math.random() * 1500, a = Math.random() * Math.PI * 2, b = Math.acos(2 * Math.random() - 1); pts.push(r * Math.sin(b) * Math.cos(a), r * Math.sin(b) * Math.sin(a), r * Math.cos(b)); }
-    const geo = new THREE.BufferGeometry(); geo.setAttribute("position", new THREE.Float32BufferAttribute(pts, 3));
-    G3.scene().add(new THREE.Points(geo, new THREE.PointsMaterial({color: 0x7fb8d8, size: 1.6, transparent: true, opacity: 0.55, depthWrite: false})));
-    // coloured clouds of light: the nebula
-    for (const [g, [x, y, z]] of Object.entries(GROUP_POS)) {
-      const grp = new THREE.Group();
-      for (let i = 0; i < 4; i++) {
-        const m = new THREE.Sprite(new THREE.SpriteMaterial({map: GLOW, color: GROUP_COL[g], transparent: true, opacity: 0.09 + i * 0.015, blending: THREE.AdditiveBlending, depthWrite: false}));
-        const sc = 620 - i * 100;
-        m.position.set(x + (Math.random() - 0.5) * 60, y + (Math.random() - 0.5) * 60, z + (Math.random() - 0.5) * 60); m.scale.set(sc, sc, 1); m.renderOrder = -1;
-        grp.add(m);
-      }
-      CLOUDS[g] = grp; G3.scene().add(grp);
-    }
-    if (!reduce) (function pulse(t) { if (hovered && hovered.__glow) { const s = hovered.__size * (7.5 + Math.sin(t / 260) * 1.4); hovered.__glow.scale.set(s, s, 1); } requestAnimationFrame(pulse); })(0);
-    G3.cameraPosition({x: 60, y: 40, z: 1150}, {x: 60, y: 0, z: 0}, 0);
-    setTimeout(() => G3.zoomToFit(reduce ? 0 : 900, 10), 2600);
-  }
-  const biggest = {};
-  nodes.forEach(n => { const g = groupOf(n); if (!biggest[g] || (n.v || 0) > (biggest[g].v || 0)) biggest[g] = n; });
-  Object.entries(biggest).forEach(([g, n]) => { const [x, y, z] = GROUP_POS[g] || [0, 0, 0]; if (!prev[n.id]) { n.x = n.fx = x; n.y = n.fy = y; n.z = n.fz = z; } });
-  nodes.forEach(n => { if (n.k === "sector" && !prev[n.id]) { n.fx = n.fy = n.fz = undefined; } });   // sectors are not pinned: they settle together with the rest
-  const present = new Set(nodes.map(groupOf));
-  Object.entries(CLOUDS).forEach(([g, c]) => { c.visible = present.has(g); });
-  G3.width(stage.clientWidth).height(stage.clientHeight).graphData({nodes, links: ls});
-  if (selected) { const n = G3.graphData().nodes.find(x => x.id === selected); if (n) setTimeout(() => setHover(n, true), 50); }
-}
-let dealFocus = null;   // a deal opened from the search: light up its institution and only its countries
-function dealSets(d, links) {
-  const inst = "i:" + d.i, keep = new Set([inst, ...d.c.map(c => "c:" + c)]), hot = new Set();
-  links.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === inst && keep.has(t)) hot.add(l); });
-  return {inst, keep, hot};
-}
-function setHover(n, sticky) {
-  if (!G3) return;
-  const focusOn = !dealFocus && pathFocus && (!n || sticky);
-  if (focusOn) {
-    const g = G3.graphData(), keep = pathFocus.keep;
-    hovered = g.nodes.find(x => x.id === pathFocus.inst) || null; nbrs = keep;
-    hotLinks = new Set(g.links.filter(l => keep.has(l.source.id || l.source) && keep.has(l.target.id || l.target)));
-  } else if (dealFocus && (!n || (sticky && n.id === "i:" + dealFocus.i))) {
-    const g = G3.graphData(), ds = dealSets(dealFocus, g.links);
-    hovered = g.nodes.find(x => x.id === ds.inst) || null; nbrs = ds.keep; hotLinks = ds.hot;
-  } else {
-  hovered = n || (selected ? G3.graphData().nodes.find(x => x.id === selected) : null);
-  nbrs = new Set(); hotLinks = new Set();
-  }
-  if (hovered && !focusOn && !(dealFocus && hovered.id === "i:" + dealFocus.i && (!n || sticky))) { nbrs.add(hovered.id); G3.graphData().links.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === hovered.id || t === hovered.id) { nbrs.add(s); nbrs.add(t); hotLinks.add(l); } }); }
-  G3.graphData().nodes.forEach(d => {
-    if (!d.__core) return;
-    const on = !hovered || nbrs.has(d.id), me = hovered && d.id === hovered.id;
-    d.__core.material.opacity = on ? 0.95 : 0.12;
-    d.__glow.material.opacity = me ? 1 : on ? (hovered ? 0.85 : 0.7) : 0.05;
-    const s = d.__size * (me ? 7.5 : 4); d.__glow.scale.set(s, s, 1);
-    if (d.__label) d.__label.material.opacity = on ? 1 : 0.15;
-  });
-  G3.linkWidth(G3.linkWidth()).linkVisibility(G3.linkVisibility()).linkDirectionalParticles(G3.linkDirectionalParticles());
-}
-// ---------- DRILL-DOWN, in this order: (1) a member state or EU institution, (2) one of its institutions (DFI), (3) a beneficiary country.
-// Sectors, contractors and frameworks of that institution in that country appear only when asked for, from the panel.
-let PATH = {ms: null, inst: null, country: null, show: {}, auto: new Set()};
-let pathFocus = null;   // {inst, keep}: the chosen institution and country lit up, nothing else
-const ownerOf = i => { const ms = (D.inst[i] || {}).ms; return "m:" + ((ms === "WBTF" || ms === "INT") ? "EU" : ms); };
-const nodeName = id => (nodeById[id] || {}).l || id.slice(2);
-function leaveDrill() {   // switch off the layers the drill-down switched on
-  pathFocus = null; PATH.show = {};
-  if (!PATH.auto.size) return;
-  PATH.auto.forEach(k => { layers[k] = false; setChip("l:" + k, false); if (k === "contractor") { CPAY = "all"; $("#cpay").value = "none"; } });
-  PATH.auto = new Set(); buildGraph();
-}
-function resetPath() { leaveDrill(); PATH.ms = PATH.inst = PATH.country = null; }
-function clickNode(n) {
-  dealFocus = null; n = nodeById[n.id] || n;
-  if (n.k === "memberstate") { leaveDrill(); PATH.ms = n.id; PATH.inst = PATH.country = null; }
-  else if (n.k === "institution") { leaveDrill(); PATH.inst = n.id; PATH.ms = ownerOf(n.id.slice(2)); PATH.country = null; }
-  else if (n.k === "country" && PATH.inst) { PATH.country = n.id; return openDrill(); }
-  else if (n.k === "country") { leaveDrill(); PATH.ms = PATH.inst = null; PATH.country = null; }
-  else pathFocus = null;
-  selected = n.id;
-  showPanel(n);
-  if (USE3D && G3) { const g = G3.graphData().nodes.find(x => x.id === n.id); setHover(g || n, true); } else highlight();   // the camera stays where it is
-}
-function drillData() {
-  const i = PATH.inst.slice(2), cc = PATH.country.slice(2), own = ownerOf(i);
-  const share = d => d.v / Math.max(1, d.c.length);
-  const deals = D.deals.filter(d => d.i === i && d.c.includes(cc) && dealOk(d)).sort((a, b) => share(b) - share(a));
-  const sum = (o, k, v) => { o[k] = o[k] || {n: 0, v: 0}; o[k].n++; o[k].v += v; };
-  const secs = {}, years = {};
-  deals.forEach(d => { sum(secs, d.s || "Sector not recorded", share(d)); sum(years, d.y || "no date", share(d)); });
-  const contracts = (D.contracts || []).filter(c => c.c === cc && c.payer === i && c.eu && (!SINCE || +String(c.d || "").slice(0, 4) >= SINCE))
-    .sort((a, b) => (b.v || 0) - (a.v || 0));
-  const fws = D.nodes.filter(f => f.k === "framework" && D.links.some(l => (l.s === PATH.inst || l.s === own) && l.t === f.id) && D.links.some(l => l.s === f.id && l.t === PATH.country));
-  const cof = D.cofin.filter(c => c.c.includes(cc) && c.m.some(m => m[0] === i));
-  return {i, cc, own, deals, secs, years, contracts, fws, cof, share,
-    total: deals.reduce((t, d) => t + share(d), 0), noAmt: deals.filter(d => !d.v).length};
-}
-function drillKeep(x) {
-  const keep = new Set([PATH.inst, PATH.country, x.own]);
-  if (PATH.show.sector) Object.keys(x.secs).forEach(s => keep.add("s:" + s));
-  if (PATH.show.contractor) x.contracts.forEach(c => (c.g || []).forEach(([g]) => keep.add(xkey(g))));
-  if (PATH.show.framework) x.fws.forEach(f => keep.add(f.id));
-  return keep;
-}
-function openDrill() {
-  dealFocus = null; selected = PATH.country;
-  const x = drillData(); pathFocus = {inst: PATH.inst, keep: drillKeep(x)};
-  drillPanel(x);
-  if (USE3D && G3) setHover(null); else highlight();
-}
-function crumbs() {
-  const b = (id, lab) => `<button data-go="${esc(id)}">${esc(lab)}</button>`, sep = `<span class="sep">›</span>`;
-  return `<div class="crumbs">` +
-    (PATH.ms ? b(PATH.ms, nodeName(PATH.ms)) : `<span class="todo">1 Member state or EU</span>`) + sep +
-    (PATH.inst ? b(PATH.inst, shortName(nodeName(PATH.inst))) : `<span class="todo">2 Institution</span>`) + sep +
-    (PATH.country ? b(PATH.country, nodeName(PATH.country)) : `<span class="todo">3 Beneficiary country</span>`) + `</div>`;
-}
-const goChips = items => `<div class="gochips">` + items.map(([id, lab, v]) => `<button data-go="${esc(id)}">${esc(lab)}${v ? `<span class="amt">${fmt(v)}</span>` : ""}</button>`).join("") + `</div>`;
-// a node's own panel, with the drill-down path on top and the next step at the bottom
-function showPanel(n) {
-  panel(n);
-  const p = $("#netpanel");
-  if (n.k === "memberstate" || n.k === "institution" || (n.k === "country" && !PATH.inst)) p.insertAdjacentHTML("afterbegin", crumbs());
-  if (n.k === "memberstate") {
-    const V = {}; D.deals.filter(dealOk).forEach(d => { if (ownerOf(d.i) === n.id) V[d.i] = (V[d.i] || 0) + d.v; });
-    const ins = Object.keys(D.inst).filter(i => ownerOf(i) === n.id && nodeById["i:" + i]).sort((a, b) => (V[b] || 0) - (V[a] || 0));
-    p.querySelector("h2").insertAdjacentHTML("afterend", `<div class="step">Step 2 · choose an institution</div>` +
-      (ins.length ? goChips(ins.map(i => ["i:" + i, shortName(instName(i)), V[i]])) : `<p class="hint">No institution of its own in the network.</p>`));
-  } else if (n.k === "institution") {
-    const i = n.id.slice(2), V = {};
-    D.deals.filter(d => d.i === i && dealOk(d)).forEach(d => d.c.forEach(c => { V[c] = (V[c] || 0) + d.v / Math.max(1, d.c.length); }));
-    const cs = Object.keys(V).filter(c => nodeById["c:" + c]).sort((a, b) => V[b] - V[a]);
-    p.querySelector(".meta").insertAdjacentHTML("afterend", `<div class="step">Step 3 · choose a beneficiary country</div>` +
-      (cs.length ? goChips(cs.map(c => ["c:" + c, nodeName("c:" + c), V[c]])) + `<p class="hint">Or click the country on the network.</p>` : `<p class="hint">No deal ${SINCE ? "since " + SINCE : "recorded"}.</p>`));
-  } else if (n.k === "country" && !PATH.inst) {
-    p.querySelector(".meta").insertAdjacentHTML("afterend", `<p class="hint">To see one institution's money here, click the institution first (or its member state, then the institution), then this country.</p>`);
-  }
-}
-function drillPanel(x) {
-  x = x || drillData();
-  const inst = nodeById[PATH.inst] || {}, cname = nodeName(PATH.country), iname = shortName(nodeName(PATH.inst));
-  const period = SINCE ? `since ${SINCE} (deals without a date left out)` : "since 1999";
-  const multi = x.deals.filter(d => d.c.length > 1).length;
-  const chk = k => `<label class="shownet"><input type="checkbox" data-show="${k}"${PATH.show[k] ? " checked" : ""}> Show on the network</label>`;
-  const secRows = Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v);
-  let html = crumbs() + `<h2>${esc(iname)} in ${esc(cname)}</h2><div class="meta">${esc(nodeName(PATH.inst))}${inst.t ? " · " + esc(TYPELABEL[inst.t]) : ""}</div>`;
-  if (!x.deals.length) html += `<p class="hint">No deal of ${esc(iname)} in ${esc(cname)} ${period}.</p>`;
-  else html += `<div class="big">${x.total ? fmt(x.total) : "amount not published"}</div>
-    <div class="hint">Commitments in ${esc(cname)} ${period}: ${x.deals.length} deal${x.deals.length === 1 ? "" : "s"}${x.noAmt ? `, ${x.noAmt} without a published amount` : ""}.${multi ? ` ${multi} deal${multi === 1 ? " covers" : "s cover"} several countries: ${esc(cname)} is credited an equal share (estimate).` : ""}</div>`;
-  html += `<button class="xlbtn" id="xldl"><svg width="14" height="14" viewBox="0 0 16 16" aria-hidden="true"><path d="M8 1v9m0 0L4.5 6.5M8 10l3.5-3.5M2 12v3h12v-3" fill="none" stroke="currentColor" stroke-width="1.6"/></svg>Download Excel</button>
-    <div class="hint">Summary, deals with source links, sectors, instruments, commitments by year, overlapping institutions, investors, every European deal in the country, contractors, frameworks, and methods.</div>`;
-  html += `<h3>Look further</h3><p class="hint">Open a section to see it; tick "Show on the network" to light it up there too.</p>
-    <details class="more" data-sec="sector"><summary>Sectors<span class="meta">${secRows.length}</span></summary>${chk("sector")}${secRows.length ? bars(secRows.map(([s, o]) => [s, o.v]), css("--k-sec")) : `<p class="hint">None recorded.</p>`}</details>
-    <details class="more" data-sec="contractor"><summary>Contractors paid by ${esc(iname)}<span class="meta">${x.contracts.length}</span></summary>${x.contracts.length ? chk("contractor") + x.contracts.map(c => `<div class="deal">${esc(c.f)}<div class="meta">${esc(c.o || c.p)}${c.d ? ", " + esc(c.d) : ""}</div><div class="meta"><span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners` : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No contract paid by ${esc(iname)} in ${esc(cname)} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).</p>`}</details>
-    <details class="more" data-sec="framework"><summary>Frameworks<span class="meta">${x.fws.length}</span></summary>${x.fws.length ? chk("framework") + x.fws.map(f => `<div class="deal">${esc(f.l)}<div class="meta">${esc(f.fk || "")}${f.src ? ` · <a href="${esc(f.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No framework links ${esc(iname)} (or its member state) to ${esc(cname)}.</p>`}</details>
-    <details class="more"><summary>Other investors<span class="meta">${x.cof.length}</span></summary>${x.cof.length ? x.cof.map(c => `<div class="deal">${[...new Set(c.m.map(m => m[0]))].map(m => esc(shortName(instName(m)))).join(" + ")}${cofEv(c)}</div>`).join("") + `<p class="hint">Only projects where a source states that these institutions fund the same project.</p>` : `<p class="hint">No co-financing stated in the sources.</p>`}</details>`;
-  html += `<h3>Deals (${x.deals.length})</h3>` + (x.deals.length ? x.deals.map(d => `<div class="deal">${esc(d.t)}<div class="meta">${d.y ? esc(d.y) : "no date"} · ${esc(d.n)}${d.s ? " · " + esc(d.s) : ""}${d.c.length > 1 ? " · also " + d.c.filter(c => c !== x.cc).map(c => esc((D.countries[c] || {}).n || c)).join(", ") : ""}${d.gu ? " · EU EFSD+ guarantee" : ""}</div>
-      <div class="meta"><span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.v && d.c.length > 1 ? ` · ${esc(cname)}'s share ${fmt(x.share(d))} (estimate)` : ""}${d.e ? " · estimated share" : ""} · <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join("") : "");
-  $("#netpanel").innerHTML = html;
-  $("#xldl").onclick = () => downloadDrill(drillData());
-}
-// clicks inside the panel: the path's buttons, the next-step chips and the "show on the network" boxes
-$("#netpanel").addEventListener("click", e => {
-  const b = e.target.closest("[data-go]"); if (!b) return;
-  const id = b.dataset.go, n = nodeById[id]; if (!n) return;
-  if (id === PATH.country && PATH.inst) return openDrill();
-  if (n.k === "institution" && !typeOn[n.t]) { typeOn[n.t] = true; setChip("t:" + n.t, true); buildGraph(); }
-  clickNode(n);
+for (const [id,key] of [["f-ms","ms"],["f-inst","inst"],["f-ins","ins"],["f-yr","yr"],["f-part","part"]])
+  document.getElementById(id).onchange = e => { state[key] = e.target.value; state.focus = null; update(); };
+document.querySelectorAll(".views button").forEach(b => b.onclick = () => {
+  state.view = b.dataset.view; state.focus = null;
+  document.querySelectorAll(".views button").forEach(x => x.setAttribute("aria-pressed", x === b));
+  document.getElementById("inv-filters").hidden = state.view === "prog" || state.view === "src" || state.view === "abt";
+  document.getElementById("inv-filters-2").hidden = state.view === "prog" || state.view === "src" || state.view === "abt";
+  document.getElementById("prog-filters").hidden = state.view !== "prog";
+  document.getElementById("est-wrap").hidden = state.view !== "ana";
+  document.getElementById("q").placeholder = state.view === "prog" ? "Search programmes by name, goal or participant" : "Search deals by name, client or institution";
+  drawLegend(); update();
 });
-$("#netpanel").addEventListener("change", e => {
-  const k = e.target.dataset && e.target.dataset.show; if (!k || !PATH.inst || !PATH.country) return;
-  PATH.show[k] = e.target.checked;
-  if (e.target.checked && !layers[k]) { layers[k] = true; setChip("l:" + k, true); PATH.auto.add(k); if (k === "contractor") { CPAY = "eu"; $("#cpay").value = "eu"; } }
-  if (!e.target.checked && PATH.auto.has(k)) { layers[k] = false; setChip("l:" + k, false); PATH.auto.delete(k); if (k === "contractor") { CPAY = "all"; $("#cpay").value = "none"; } }
-  const open = [...document.querySelectorAll("#netpanel details[open]")].map(d => d.dataset.sec);
-  pathFocus = {inst: PATH.inst, keep: drillKeep(drillData())};
-  buildGraph();
-  if (USE3D && G3) setTimeout(() => setHover(null), 80); else highlight();
-  open.forEach(s => { const d = document.querySelector(`#netpanel details[data-sec="${s}"]`); if (d) d.open = true; });
-});
-// ---------- EXCEL: a real .xlsx written in the browser (no library, nothing sent anywhere)
-const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
-function crc32(b) { let c = ~0; for (let i = 0; i < b.length; i++) c = CRC_T[(c ^ b[i]) & 255] ^ (c >>> 8); return (~c) >>> 0; }
-function zipStore(files) {
-  const enc = new TextEncoder(), parts = [], central = []; let off = 0;
-  for (const f of files) {
-    const nm = enc.encode(f.name), data = enc.encode(f.text), crc = crc32(data), sz = data.length;
-    const h = new DataView(new ArrayBuffer(30));
-    h.setUint32(0, 0x04034b50, true); h.setUint16(4, 20, true); h.setUint16(6, 0x0800, true); h.setUint16(12, 0x21, true);
-    h.setUint32(14, crc, true); h.setUint32(18, sz, true); h.setUint32(22, sz, true); h.setUint16(26, nm.length, true);
-    parts.push(new Uint8Array(h.buffer), nm, data);
-    const c = new DataView(new ArrayBuffer(46));
-    c.setUint32(0, 0x02014b50, true); c.setUint16(4, 20, true); c.setUint16(6, 20, true); c.setUint16(8, 0x0800, true); c.setUint16(14, 0x21, true);
-    c.setUint32(16, crc, true); c.setUint32(20, sz, true); c.setUint32(24, sz, true); c.setUint16(28, nm.length, true); c.setUint32(42, off, true);
-    central.push(new Uint8Array(c.buffer), nm);
-    off += 30 + nm.length + sz;
-  }
-  const csz = central.reduce((t, a) => t + a.length, 0), e = new DataView(new ArrayBuffer(22));
-  e.setUint32(0, 0x06054b50, true); e.setUint16(8, files.length, true); e.setUint16(10, files.length, true); e.setUint32(12, csz, true); e.setUint32(16, off, true);
-  return new Blob([...parts, ...central, new Uint8Array(e.buffer)], {type: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"});
-}
-const xesc = v => String(v).replace(/[\u0000-\u0008\u000B\u000C\u000E-\u001F]/g, "").replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
-const colL = i => { let s = ""; i++; while (i) { const m = (i - 1) % 26; s = String.fromCharCode(65 + m) + s; i = (i - 1 - m) / 26; } return s; };
-// cells: a number, a text, {p: number} (one decimal), {t: text, link: url} (clickable), {h: text} (bold section title)
-function sheetXml(rows, widths) {
-  const links = [];
-  const cols = `<cols>${widths.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join("")}</cols>`;
-  const str = (ref, v, st) => `<c r="${ref}" t="inlineStr"${st ? ` s="${st}"` : ""}><is><t xml:space="preserve">${xesc(String(v).slice(0, 32000))}</t></is></c>`;
-  const body = rows.map((r, ri) => `<row r="${ri + 1}">` + r.map((v, ci) => {
-    if (v === null || v === undefined || v === "") return "";
-    const ref = colL(ci) + (ri + 1);
-    if (typeof v === "number") return isFinite(v) ? `<c r="${ref}" s="${ri === 0 ? 1 : 2}"><v>${Math.round(v)}</v></c>` : "";
-    if (typeof v === "object" && "p" in v) return isFinite(v.p) ? `<c r="${ref}" s="4"><v>${Math.round(v.p * 10) / 10}</v></c>` : "";
-    if (typeof v === "object" && "h" in v) return str(ref, v.h, 1);
-    if (typeof v === "object" && v.link) { if (/^https?:\/\//.test(v.link)) { links.push([ref, v.link]); return str(ref, v.t || v.link, 3); } return str(ref, v.t || v.link); }
-    return str(ref, v, ri === 0 ? 1 : 0);
-  }).join("") + `</row>`).join("");
-  const hl = links.length ? `<hyperlinks>${links.map(([ref], k) => `<hyperlink ref="${ref}" r:id="rL${k + 1}"/>`).join("")}</hyperlinks>` : "";
-  const xml = `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>${cols}<sheetData>${body}</sheetData>${hl}</worksheet>`;
-  const rels = links.length ? `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${links.map(([, u], k) => `<Relationship Id="rL${k + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" Target="${xesc(u)}" TargetMode="External"/>`).join("")}</Relationships>` : null;
-  return {xml, rels};
-}
-function xlsxBlob(sheets) {
-  const NS = 'xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"', R = 'xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"';
-  const built = sheets.map(s => sheetXml(s.rows, s.widths));
-  const files = [
-    {name: "[Content_Types].xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>${sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join("")}</Types>`},
-    {name: "_rels/.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/></Relationships>`},
-    {name: "xl/workbook.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><workbook ${NS} ${R}><sheets>${sheets.map((s, i) => `<sheet name="${xesc(s.name.slice(0, 31))}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join("")}</sheets></workbook>`},
-    {name: "xl/_rels/workbook.xml.rels", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join("")}<Relationship Id="rId${sheets.length + 1}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/></Relationships>`},
-    {name: "xl/styles.xml", text: `<?xml version="1.0" encoding="UTF-8" standalone="yes"?><styleSheet ${NS}><numFmts count="1"><numFmt numFmtId="164" formatCode="0.0"/></numFmts><fonts count="3"><font><sz val="11"/><name val="Calibri"/></font><font><b/><sz val="11"/><name val="Calibri"/></font><font><u/><sz val="11"/><color rgb="FF0563C1"/><name val="Calibri"/></font></fonts><fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills><borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs><cellXfs count="5"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/><xf numFmtId="0" fontId="1" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="3" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/><xf numFmtId="0" fontId="2" fillId="0" borderId="0" xfId="0" applyFont="1"/><xf numFmtId="164" fontId="0" fillId="0" borderId="0" xfId="0" applyNumberFormat="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`},
-    ...built.map((b, i) => ({name: `xl/worksheets/sheet${i + 1}.xml`, text: b.xml})),
-    ...built.map((b, i) => b.rels && ({name: `xl/worksheets/_rels/sheet${i + 1}.xml.rels`, text: b.rels})).filter(Boolean)
-  ];
-  return zipStore(files);
-}
-// Publish What You Fund, Aid Transparency Index 2026 (entered by hand, as in About); the DFI Transparency Index 2025 score comes from the tracker
-const ATI_SCORE = {"eu-intpa": "85.1/100", "afd": "66.9/100", "ebrd": "59.2/100 (public-sector portfolio), 55.3/100 (private-sector portfolio)"};
-const INSTR = ["Grant", "Loan", "Equity", "Guarantee", "Export finance", "Unknown"];
-function drillSheets(x) {
-  const iname = nodeName(PATH.inst), cname = nodeName(PATH.country), inst = D.inst[x.i] || {}, cc = x.cc;
-  const cn = c => (D.countries[c] || {}).n || c, NP = "amount not published", pct = (a, b) => b ? {p: 100 * a / b} : "";
-  const L = (u, t) => u ? {t: t || u, link: u} : "";
-  const instr = d => INSTR.includes(d.n) ? d.n : (d.n || "Unknown");
-  const period = SINCE ? `${SINCE} onward (deals without a date left out)` : "1999 onward (all years)";
-  const share = x.share, mine = x.deals;
-  // every European deal in this country, all institutions, in the chosen period
-  const all = D.deals.filter(d => d.c.includes(cc) && dealOk(d));
-  const ctot = all.reduce((t, d) => t + share(d), 0);
-  const byInst = {}; all.forEach(d => { const o = byInst[d.i] = byInst[d.i] || {n: 0, v: 0, secs: {}, cells: new Set()}; o.n++; o.v += share(d); o.secs[d.s || "Sector not recorded"] = (o.secs[d.s || "Sector not recorded"] || 0) + share(d); o.cells.add(d.s || "Sector not recorded"); });
-  const rankList = Object.entries(byInst).sort((a, b) => b[1].v - a[1].v), rank = rankList.findIndex(([i]) => i === x.i) + 1;
-  // which deals are co-financed, and with whom (only where a source states it)
-  const cofOf = {}; x.cof.forEach(c => c.m.forEach(m => { if (m[0] === x.i) cofOf[m[4]] = (cofOf[m[4]] || []).concat(c.m.filter(o => o[0] !== x.i).map(o => o[0])); }));
-  // instruments
-  const ins = {}; mine.forEach(d => { const k = instr(d); ins[k] = ins[k] || {n: 0, v: 0, np: 0}; ins[k].n++; ins[k].v += share(d); if (!d.v) ins[k].np++; });
-  const insKeys = INSTR.filter(k => ins[k]).concat(Object.keys(ins).filter(k => !INSTR.includes(k)));
-  // sectors, with the country's whole European money in each sector
-  const secAll = {}; all.forEach(d => { const s = d.s || "Sector not recorded"; secAll[s] = secAll[s] || {}; secAll[s][d.i] = (secAll[s][d.i] || 0) + share(d); });
-  const hhi = o => { const t = Object.values(o).reduce((a, b) => a + b, 0); return t ? Math.round(Object.values(o).reduce((a, v) => a + (100 * v / t) ** 2, 0)) : ""; };
-  const secRows = Object.entries(x.secs).sort((a, b) => b[1].v - a[1].v).map(([s, o]) => {
-    const ds = mine.filter(d => (d.s || "Sector not recorded") === s), yrs = ds.map(d => +d.y).filter(Boolean);
-    const field = secAll[s] || {}, ftot = Object.values(field).reduce((a, b) => a + b, 0);
-    const ranked = Object.entries(field).sort((a, b) => b[1] - a[1]), lead = ranked[0];
-    return [s, o.n, o.v || NP, pct(o.v, x.total), ...insKeys.map(k => ds.filter(d => instr(d) === k).reduce((t, d) => t + share(d), 0) || ""),
-      yrs.length ? Math.min(...yrs) + "" : "", yrs.length ? Math.max(...yrs) + "" : "",
-      ftot || "", pct(o.v, ftot), (ranked.findIndex(([i]) => i === x.i) + 1) + " of " + ranked.length, ranked.length - 1,
-      lead ? shortName(instName(lead[0])) : "", lead ? pct(lead[1], ftot) : "", hhi(field)];
-  });
-  // other institutions in the country and how much they overlap with this one
-  const me = byInst[x.i] || {secs: {}, cells: new Set()};
-  const gpos = Object.fromEntries((D.top || []).map((id, k) => [id, k])), gp = D.top && D.top.includes(x.i);
-  const others = rankList.filter(([i]) => i !== x.i).map(([i, o]) => {
-    const shared = [...o.cells].filter(s => me.cells.has(s)), uni = new Set([...o.cells, ...me.cells]).size;
-    const ov = shared.reduce((t, s) => t + Math.min(me.secs[s] || 0, o.secs[s] || 0), 0);
-    const cof = x.cof.filter(c => c.m.some(m => m[0] === i)).length;
-    const glob = gp && i in gpos ? D.mjac[gpos[x.i]][gpos[i]] : null;
-    const oi = D.inst[i] || {};
-    return {i, row: [instName(i), TYPELABEL[oi.t] || oi.t || "", nodeName(ownerOf(i)), o.n, o.v || NP, pct(o.v, ctot),
-      shared.length, uni ? {p: 100 * shared.length / uni} : "", ov || "", shared.sort((a, b) => Math.min(me.secs[b], o.secs[b]) - Math.min(me.secs[a], o.secs[a])).join("; "),
-      cof, glob == null ? "not computed (outside the 24 largest)" : {p: glob}], ov, shared: shared.length, cof};
-  }).sort((a, b) => (b.ov - a.ov) || (b.shared - a.shared) || (b.cof - a.cof));
-  const principal = others.filter(o => o.ov > 0 || o.cof > 0).slice(0, 5);
-  const yrs = mine.map(d => +d.y).filter(Boolean), biggest = mine.filter(d => d.v)[0], gu = mine.filter(d => d.gu);
-  const summary = [["Field", "Value"],
-    [{h: "The institution"}], ["Institution", iname], ["Type", TYPELABEL[inst.t] || inst.t || ""], ["Owner (member state or EU)", nodeName(x.own)],
-    ["Transparency: PWYF DFI Transparency Index 2025", inst.tr || "not assessed"], ["Transparency: PWYF Aid Transparency Index 2026", ATI_SCORE[x.i] || "not assessed"],
-    [{h: "Its money in " + cname}], ["Beneficiary country", cname], ["Period", period],
-    ["Deals", mine.length], ["Deals without a published amount", x.noAmt],
-    ["Commitments credited to " + cname + " (EUR)", mine.length && x.total ? x.total : NP],
-    ["First and last year with a deal", yrs.length ? Math.min(...yrs) + " – " + Math.max(...yrs) : "no dated deal"],
-    ["Largest deal", biggest ? biggest.t + " (" + fmt(biggest.v) + (biggest.y ? ", " + biggest.y : "") + ")" : NP],
-    ["Instruments", insKeys.map(k => `${k}: ${ins[k].n} deal${ins[k].n === 1 ? "" : "s"}, ${fmt(ins[k].v)} (${x.total ? Math.round(100 * ins[k].v / x.total) : 0}%)`).join("; ") || "none"],
-    ["Main sectors", secRows.slice(0, 3).map(r => `${r[0]} (${typeof r[2] === "number" ? fmt(r[2]) : r[2]})`).join("; ") || "none"],
-    ["Deals covered by an EU EFSD+ guarantee", gu.length],
-    [{h: "Its place among European institutions in " + cname}],
-    ["All European public money in " + cname + " (EUR)", ctot || NP], ["Institutions active in " + cname, rankList.length],
-    ["Rank of " + shortName(iname) + " by amount", rank ? rank + " of " + rankList.length : "no deal"], ["Its share of European money in " + cname, pct(x.total, ctot)],
-    ["Principal overlapping institutions", principal.length ? principal.map(o => `${shortName(instName(o.i))} (${o.shared} shared sector${o.shared === 1 ? "" : "s"}, overlap ${fmt(o.ov)}${o.cof ? ", " + o.cof + " co-financed project" + (o.cof === 1 ? "" : "s") : ""})`).join("; ") : "none"],
-    [{h: "Contractors, frameworks"}], ["Contracts paid by this institution in " + cname, x.contracts.length], ["Frameworks linking the two", x.fws.length ? x.fws.map(f => f.l).join("; ") : "none"],
-    [{h: "About this file"}], ["Data", "EU-CFA Public Finance Tracker data of " + D.generated], ["Exported", new Date().toISOString().slice(0, 10)],
-    ["Methods", "See the sheet 'Methods and sources'"]].concat(D.site ? [["Tracker", L(D.site)]] : []);
-  const dealHead = ["Title", "Year", "Sector", "Instrument", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "Implementing or delegating organisation (as in the source)", "EU guarantee", "EU or member-state money named", "Co-financed with (stated in a source)", "Source"];
-  const dealRow = d => [d.t, d.y || "no date", d.s || "", instr(d), d.v ? d.v : NP, d.v ? share(d) : "",
-    d.c.length > 1 ? "yes: split equally between " + d.c.length + " countries" : d.e ? "yes: estimated share in the source" : "no",
-    d.c.map(cn).join(", "), d.g ? d.g + (d.gm ? " (" + d.gm + ")" : "") : "", d.gu || "", d.eu ? Object.keys(d.eu).map(instName).join(", ") : "",
-    [...new Set(cofOf[d.u] || [])].map(i => shortName(instName(i))).join(", "), L(d.u, "source record")];
-  const deals = [dealHead].concat(mine.map(dealRow));
-  const secs = [["Sector", "Deals", "Commitments credited (EUR)", "Share of its total (%)", ...insKeys.map(k => k + " (EUR)"), "First year", "Last year",
-    `All European money in this sector in ${cname} (EUR)`, "Its share of the sector (%)", "Its rank in the sector", "Other institutions in the sector", "Lead institution", "Lead's share (%)", "Concentration (HHI, 0–10,000)"]].concat(secRows);
-  const insSheet = [["Instrument", "Deals", "Of which without a published amount", "Commitments credited (EUR)", "Share of its total (%)"]]
-    .concat(insKeys.map(k => [k, ins[k].n, ins[k].np, ins[k].v || NP, pct(ins[k].v, x.total)]))
-    .concat([[], [{h: "Sector × instrument (EUR credited)"}], ["Sector", ...insKeys]])
-    .concat(secRows.map(r => [r[0], ...insKeys.map((k, j) => r[4 + j])]));
-  const yearMap = {}; mine.forEach(d => { const y = d.y || "no date"; yearMap[y] = yearMap[y] || {n: 0, v: 0}; yearMap[y].n++; yearMap[y].v += share(d); yearMap[y][instr(d)] = (yearMap[y][instr(d)] || 0) + share(d); });
-  const years = [["Year", "Deals", "Commitments credited (EUR)", ...insKeys.map(k => k + " (EUR)")]]
-    .concat(Object.keys(yearMap).sort().map(y => [y, yearMap[y].n, yearMap[y].v || NP, ...insKeys.map(k => yearMap[y][k] || "")]));
-  const ovl = [["Institution", "Type", "Owner", `Deals in ${cname}`, `Money in ${cname} (EUR)`, `Share of European money in ${cname} (%)`,
-    "Sectors shared with " + shortName(iname), "Overlap in this country (%)", "Overlap amount (EUR)", "Shared sectors, largest overlap first", "Co-financed projects with " + shortName(iname), "Overlap across the Franc Zone (%)"]]
-    .concat(others.map(o => o.row));
-  const inv = [["Role", "Actor", "Deal or project", "Amount (EUR)", "Note", "Source"],
-    ["Lead institution", iname, mine.length + " deals", x.total || NP, "Commitments credited to " + cname, ""],
-    ["Owner", nodeName(x.own), "", "", "Member state or EU body that owns or funds the institution", ""]];
-  gu.forEach(d => inv.push(["EU guarantee (EFSD+)", "European Union", d.t, d.v || NP, "Covers part of the risk; not additional EU money", L(d.u, "source record")]));
-  mine.filter(d => d.g).forEach(d => inv.push(["Implementing agency", d.g + (d.gm ? " (" + d.gm + ")" : ""), d.t, d.v || NP, "Implements this money for " + shortName(iname), L(d.u, "source record")]));
-  mine.filter(d => d.eu && Object.keys(d.eu).length).forEach(d => Object.entries(d.eu).forEach(([k, q]) => inv.push(["EU or member-state money named", instName(k), d.t, "", q, L(d.u, "source record")])));
-  x.cof.forEach(c => { (c.ev || []).filter(e => e.i !== x.i).forEach(e => inv.push(["Co-funder (stated in a source)", instName(e.i), c.m[0][1], "", e.e, L(e.u, "source")]));
-    if (c.p !== x.i) c.m.filter(m => m[0] === c.p && m[3] !== null).forEach(m => inv.push(["Co-funder (stated in a source)", instName(m[0]), m[1], m[3] || NP, "Its own record names " + shortName(iname) + " as a co-funder", L(m[4], "source record")])); });
-  const con = [["Contract holder", "Member state of the holder", "Object", "Project", "Date", "Contract amount (EUR)", "Partners", "Share credited to this holder (EUR)", "Paid by", "Source"]]
-    .concat(x.contracts.length ? x.contracts.flatMap(c => (c.g && c.g.length ? c.g : [[c.f, c.ms]]).map(([g, m]) => [g, m || "", c.o || "", c.p || c.proj || "", c.d || "",
-      c.v ? c.v : (c.amt_txt || NP), c.parts || 1, c.v ? (c.parts > 1 ? c.v / c.parts : c.v) : "", c.paid || "", L(c.src, "source")]))
-      : [[`No contract paid by ${iname} in ${cname} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).`]]);
-  const fw = [["Framework", "Kind", "Source"]].concat(x.fws.length ? x.fws.map(f => [f.l, f.fk || "", L(f.src, "source")]) : [["None found"]]);
-  const allSheet = [["Institution", "Owner", "Type", ...dealHead.slice(0, 4), dealHead[4], dealHead[5], dealHead[6], dealHead[8], "EU guarantee", "Source"]]
-    .concat(all.sort((a, b) => (b.i === x.i) - (a.i === x.i) || share(b) - share(a)).map(d => { const r = dealRow(d), oi = D.inst[d.i] || {};
-      return [instName(d.i), nodeName(ownerOf(d.i)), TYPELABEL[oi.t] || oi.t || "", ...r.slice(0, 7), r[8], r[9], r[12]]; }));
-  const methods = [["Topic", "How it is done"],
-    [{h: "Scope"}],
-    ["What is counted", "Investment and development finance from European public financial institutions (development banks, DFIs, promotional banks, export credit agencies, EU institutions) and World Bank trust funds financed by European donors, to the 14 CFA franc countries, since 1999. EU humanitarian aid and foreign-policy grants are excluded. Same rules as the EU-CFA Public Finance Tracker."],
-    ["Amounts", "Commitments as published by each source, converted to euros at ECB reference rates. When no amount is published the deal is listed with 'amount not published' and counts as zero in totals: no amount is estimated or invented."],
-    ["Deals covering several countries", "The amount is split equally between the countries named. That share is an estimate and is flagged on every deal concerned. 'Estimated share in the source' means the tracker already holds an estimate for that deal."],
-    ["Instruments", "Grant, loan, equity, guarantee or export finance, as recorded by the source (IATI finance type or the institution's own label). 'Unknown' when the source does not say."],
-    ["Sectors", "Each deal is placed in one of the tracker's 11 sectors from its sector codes or its title. 'Other (social, humanitarian, multi-sector)' collects deals that fit none or several."],
-    [{h: "Overlap"}],
-    ["Overlap in this country (%)", "Share of the sectors where at least one of the two institutions is active in this country in which both are active (Jaccard index). Deals without a published amount count, since they show presence."],
-    ["Overlap amount (EUR)", "For each shared sector, the smaller of the two institutions' amounts, added up: the money that could be duplicated."],
-    ["Overlap across the Franc Zone (%)", "The same Jaccard index computed over country–sector cells in all 14 countries, as in the network's Overlap tab and the overlap report. Computed for the 24 largest institutions."],
-    ["Co-financed projects", "Counted only when a source states that two or more European public financial institutions fund the same project: the publisher's own IATI record (or its parent project record) naming another European institution as a funder alongside its own money; the Commission's list of approved blending operations (EU grant and its lead finance institution); an EBRD project page stating co-financing with a named institution; or a row checked by hand with its source and quote. Similar titles, shared places and shared sectors are never used. The statement and its source are given in the Investors sheet."],
-    ["Concentration (HHI)", "Herfindahl–Hirschman index of the institutions' shares of European money in that sector and country (0–10,000). Above 2,500: one or two institutions dominate."],
-    ["Lead institution", "The institution with the largest amount in that sector in this country."],
-    [{h: "Other"}],
-    ["EU guarantee (EFSD+)", "The EU covers part of the risk of these operations. The amount shown is the institution's own investment, not additional EU money."],
-    ["Contractors", "Only contracts that this institution paid, from AFD open data (contracts with EU financial participation), national procurement portals and World Bank awards read by the procurement scraper. Consortium contracts are split equally between partners (estimate). Contracts paid by national budgets or World Bank credits are left out of this file."],
-    ["Frameworks", "Team Europe Initiatives, Global Gateway packages, energy partnerships and similar programmes naming this institution (or its member state) and this country. They carry no amounts."],
-    ["Transparency scores", "Publish What You Fund: DFI Transparency Index 2025 and Aid Transparency Index 2026. 'not assessed' means the institution is not in that index."],
-    [{h: "Sources"}]].concat((D.tracker_sources || []).map(r => [r.name + (r.provider ? " (" + r.provider + ")" : ""), r.url ? {t: (r.provides || "").slice(0, 300) || r.url, link: r.url} : (r.provides || "")]));
-  return [
-    {name: "Summary", rows: summary, widths: [46, 110]},
-    {name: "Deals", rows: deals, widths: [60, 9, 26, 14, 18, 22, 30, 30, 26, 26, 30, 30, 18]},
-    {name: "Sectors", rows: secs, widths: [36, 8, 22, 14, ...insKeys.map(() => 16), 10, 10, 24, 14, 14, 14, 20, 12, 16]},
-    {name: "Instruments", rows: insSheet, widths: [36, ...insKeys.map(() => 18)].map((w, i) => Math.max(w, [36, 8, 18, 24, 18][i] || 0))},
-    {name: "Commitments by year", rows: years, widths: [12, 8, 24, ...insKeys.map(() => 16)]},
-    {name: "Overlapping institutions", rows: ovl, widths: [44, 22, 18, 10, 18, 14, 12, 12, 18, 60, 14, 18]},
-    {name: "Investors", rows: inv, widths: [34, 40, 50, 18, 50, 18]},
-    {name: "All deals in " + cname.replace(/[\[\]:*?\/\\]/g, ""), rows: allSheet, widths: [40, 18, 20, 60, 9, 26, 14, 18, 22, 30, 26, 26, 18]},
-    {name: "Contractors", rows: con, widths: [44, 12, 40, 40, 12, 18, 9, 20, 40, 14]},
-    {name: "Frameworks", rows: fw, widths: [60, 30, 14]},
-    {name: "Methods and sources", rows: methods, widths: [44, 120]}];
-}
-function downloadDrill(x) {
-  const slug = s => s.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^A-Za-z0-9]+/g, "-").replace(/^-|-$/g, "");
-  const a = document.createElement("a");
-  a.href = URL.createObjectURL(xlsxBlob(drillSheets(x)));
-  a.download = `EU-CFA_${slug(shortName(nodeName(PATH.inst)))}_${slug(nodeName(PATH.country))}${SINCE ? "_since-" + SINCE : ""}.xlsx`;
-  document.body.append(a); a.click(); a.remove(); setTimeout(() => URL.revokeObjectURL(a.href), 4000);
-}
-// full screen: the network and its panel together
-$("#fs").onclick = () => { const v = $("#v-net"); if (!document.fullscreenElement) (v.requestFullscreen ? v.requestFullscreen() : v.webkitRequestFullscreen && v.webkitRequestFullscreen()); else document.exitFullscreen(); };
-document.addEventListener("fullscreenchange", () => {
-  $("#fs span").textContent = document.fullscreenElement ? "Exit full screen" : "Full screen";
-  setTimeout(() => { if (USE3D && G3) G3.width($("#netstage").clientWidth).height($("#netstage").clientHeight); else buildGraph(); }, 120);
-});
-const nodeById = Object.fromEntries(D.nodes.map(n => [n.id, n]));
-const COL = {country: 0.86, memberstate: 0.06, institution: 0.34, agency: 0.6, sector: 0.6, framework: 0.97, contractor: 0.7};
-function visibleNode(n) {
-  if (n.k === "institution") return typeOn[n.t];
-  if (n.k === "country") return true;
-  if (n.k === "sector" && focusCountry) return true;  // a clicked country shows its sectors
-  return layers[n.k];
-}
-// ---------- "Since": the network recalculated from the deals and contracts of the chosen period
-let SINCE = 0, CPAY = "all";      // CPAY: which contracts the contractors are drawn from
-const cpayOk = c => CPAY === "all" || (CPAY === "eu" ? !!c.eu : !c.eu);
-const ALL_LINKS = D.links.slice(), ORIG_V = Object.fromEntries(D.nodes.map(n => [n.id, n.v]));
-const xkey = g => "x:" + g.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
-const dealOk = d => !SINCE || (d.y && +d.y >= SINCE);
-function derive() {
-  if (!SINCE && CPAY === "all") return {links: ALL_LINKS, v: ORIG_V, inst: null};
-  const L = new Map(), V = {}, inst = new Set();
-  const add = (s, t, v) => { const k = s + "|" + t, o = L.get(k) || {s, t, v: 0, n: 0}; o.v += v; o.n++; L.set(k, o); };
-  const addV = (id, v) => { V[id] = (V[id] || 0) + v; };
-  for (const d of D.deals) {
-    if (!dealOk(d)) continue;
-    const iid = "i:" + d.i, sh = d.v / Math.max(1, d.c.length); inst.add(d.i); addV(iid, d.v);
-    d.c.forEach(c => { add(iid, "c:" + c, sh); addV("c:" + c, sh); });
-    if (d.s) { add(iid, "s:" + d.s, d.v); addV("s:" + d.s, d.v); }
-    if (d.g && (D.inst[d.i] || {}).t === "EU institution") { add(iid, "a:" + d.g, d.v); addV("a:" + d.g, d.v); }
-  }
-  inst.forEach(i => { const ms = (D.inst[i] || {}).ms, owner = (ms === "WBTF" || ms === "INT") ? "EU" : ms, f = ms === "INT" ? D.ebrd.share : 1, v = (V["i:" + i] || 0) * f;
-    add("m:" + owner, "i:" + i, v); addV("m:" + owner, v); });
-  for (const c of (D.contracts || [])) {
-    const yr = +String(c.d || "").slice(0, 4); if (SINCE && (!yr || yr < SINCE)) continue;
-    if (!cpayOk(c)) continue;
-    for (const [g, m] of (c.g || [])) { const x = xkey(g), val = c.v / (c.parts || 1); addV(x, val); if (c.eu && c.payer) add("i:" + c.payer, x, val); add(x, "c:" + c.c, val); if (!c.eu) { const o = L.get(x + "|c:" + c.c); o.others = (o.others || 0) + val; } if (!L.has("m:" + m + "|" + x)) L.set("m:" + m + "|" + x, {s: "m:" + m, t: x, v: 0, n: 1}); }
-  }
-  // links without amounts stay: frameworks, agencies' member states, EBRD co-financing (if the EBRD has deals in the period)
-  ALL_LINKS.filter(l => l.s.startsWith("f:") || l.t.startsWith("f:") || (l.s.startsWith("m:") && l.t.startsWith("a:")) || (l.co && inst.has("ebrd")))
-    .forEach(l => { if (!L.has(l.s + "|" + l.t)) L.set(l.s + "|" + l.t, Object.assign({}, l)); });
-  return {links: [...L.values()], v: V, inst: SINCE ? inst : null};
-}
-function csecNow(cc) {
-  if (!SINCE) return D.csec[cc] || {};
-  const m = {}; D.deals.filter(d => dealOk(d) && d.s && d.c.includes(cc)).forEach(d => { m[d.s] = (m[d.s] || 0) + d.v / Math.max(1, d.c.length); }); return m;
-}
-function buildGraph() {
-  updateCpayCounts();
-  const der = derive();
-  D.links = der.links; D.nodes.forEach(n => { n.v = der.v[n.id] || 0; });   // panels read the current period
-  const ns = D.nodes.filter(visibleNode).filter(n => !(der.inst && n.k === "institution" && !der.inst.has(n.id.slice(2)))).map(n => Object.assign({}, n));
-  const ok = new Set(ns.map(n => n.id));
-  let ls = D.links.filter(l => ok.has(l.s) && ok.has(l.t))
-    .filter(l => !(focusCountry && !layers.sector && l.t.startsWith("s:")))   // in country focus, sectors connect to that country only
-    .map(l => ({source:l.s, target:l.t, v:l.v, n:l.n, co:l.co, own:l.own, others:l.others}));
-  if (focusCountry) Object.entries(csecNow(focusCountry)).forEach(([sec, v]) => { if (ok.has("s:" + sec)) ls.push({source:"c:" + focusCountry, target:"s:" + sec, v, n:0, cs:true}); });
-  const used = new Set(ls.flatMap(l => [l.source, l.target]));
-  const nodes = ns.filter(n => used.has(n.id) || n.k === "country" || n.k === "memberstate" || n.k === "institution");
-  const W = $("#netstage").clientWidth, H = $("#netstage").clientHeight;
-  const r0 = d3.scaleSqrt().domain([0, d3.max(nodes, n => n.v) || 1]).range([1.6, 30]);   // area proportional to euros
-  const r = v => r0(v); const rn = d => r0(d.v || 0);
-  if (USE3D) {
-    const instV = nodes.filter(n => n.k === "institution").map(n => n.v).sort((a, b) => b - a), cut = instV[Math.min(14, instV.length - 1)] || 0;
-    render3D(nodes, ls, rn, d => d.k === "country" || d.k === "memberstate" || d.k === "institution" || d.k === "agency" || d.k === "contractor" || (d.k === "sector" && focusCountry));
-    return;
-  }
-  const w = d3.scaleSqrt().domain([0, d3.max(ls, l => l.v) || 1]).range([0.4, 6]);
-  gl.selectAll("*").remove(); gn.selectAll("*").remove();
-  const link = gl.selectAll("line").data(ls).join("line").attr("class", "link")
-    .attr("stroke", l => { if (l.cs) return css("--k-sec"); const s = nodeById[l.source]; return s && s.k === "institution" ? KIND.institution.c(s.t) : "#5f7f8c"; })
-    .attr("stroke-width", l => l.v ? w(l.v) : 0.6).attr("stroke-dasharray", l => l.v ? null : "3 3");
-  const node = gn.selectAll("g").data(nodes, n => n.id).join("g").attr("class", "node")
-    .call(d3.drag().on("start", (e, d) => { if (!e.active) sim.alphaTarget(0.2).restart(); d.fx = d.x; d.fy = d.y; })
-      .on("drag", (e, d) => { d.fx = e.x; d.fy = e.y; }).on("end", (e) => { if (!e.active) sim.alphaTarget(0); }))
-    .on("dblclick", (e, d) => { d.fx = null; d.fy = null; sim.alpha(0.3).restart(); })
-    .on("mousemove", (e, d) => showTip(e, `<b>${esc(d.l)}</b><br>${esc(KIND[d.k].label)}${d.v ? "<br>" + fmt(d.v) + " in the Franc Zone" : ""}`))
-    .on("mouseleave", hideTip).on("click", (e, d) => { dealFocus = null;
-      selected = d.id;
-
-      highlight(); panel(nodeById[d.id] || d);
-    });
-  const csz = focusCountry ? d3.scaleSqrt().domain([0, d3.max(Object.values(csecNow(focusCountry))) || 1]).range([4, 16]) : null;
-  if (csz) nodes.forEach(d => { if (d.k === "sector" && !layers.sector) d.fv = csecNow(focusCountry)[d.id.slice(2)] || 0; });
-  node.append("circle").attr("r", d => d.k === "framework" ? 5 : (csz && d.k === "sector" && !layers.sector) ? csz(d.fv) : rn(d))
-    .attr("fill", d => d.k === "framework" ? "none" : KIND[d.k].c(d.t, d.u)).attr("stroke", d => d.k === "framework" ? css("--k-fw") : "#000")
-    .attr("stroke-width", d => d.k === "framework" ? 1.5 : 0.8);
-  node.filter(d => d.k !== "framework" && (d.k !== "sector" || d.v > 0)).append("text")
-    .attr("text-anchor", d => d.k === "sector" ? "end" : "start").attr("dx", d => d.k === "sector" ? -(rn(d) + 3) : rn(d) + 3).attr("dy", 3.5)
-    .text(d => d.k === "institution" ? shortName(d.l) : d.l.length > 28 ? d.l.slice(0, 26) + "…" : d.l);
-  if (sim) sim.stop();
-  sim = d3.forceSimulation(nodes)
-    .force("link", d3.forceLink(ls).id(d => d.id).distance(110).strength(0.06))
-    .force("charge", d3.forceManyBody().strength(d => -90 - rn(d) * 9))
-    .force("x", d3.forceX(d => W * (d.k === "sector" && focusCountry && !layers.sector ? 0.93 : groupOf(d) === "owners" ? 0.08 : (COL[d.k] ?? 0.5))).strength(0.55))
-    .force("y", d3.forceY(H / 2).strength(0.04))
-    .force("collide", d3.forceCollide(d => rn(d) + 9).strength(0.9))
-    .on("tick", () => {
-      link.attr("x1", l => l.source.x).attr("y1", l => l.source.y).attr("x2", l => l.target.x).attr("y2", l => l.target.y);
-      node.attr("transform", d => `translate(${d.x},${d.y})`);
-    });
-  if (reduce) { sim.stop(); for (let i = 0; i < 300; i++) sim.tick(); link.attr("x1", l => l.source.x).attr("y1", l => l.source.y).attr("x2", l => l.target.x).attr("y2", l => l.target.y); node.attr("transform", d => `translate(${d.x},${d.y})`); }
-  window._net = {node, link, ls};
-  highlight();
-}
-const SHORT_ID = {"eu-intpa":"European Commission","eu-eutf":"EU Trust Fund for Africa","edfi-mc":"ElectriFI / AgriFI","eu-blending":"EU blending grants",
-  "eu-aitf":"EU-AITF","wbtf":"World Bank trust funds","eib":"EIB","afd":"AFD","kfw-db":"KfW","proparco":"Proparco","deg":"DEG","fmo":"FMO","bio":"BIO",
-  "invest-intl":"Invest International","dggf":"DGGF","finnfund":"Finnfund","ifu":"Impact Fund Denmark","atradius-dsb":"Atradius DSB","bgk":"BGK","kuke":"KUKE",
-  "cofides":"COFIDES","swedfund":"Swedfund","sace":"SACE","cdp":"CDP","eifo":"EIFO","credendo":"Credendo","bpifrance-ae":"Bpifrance Assurance Export","oeeb":"OeEB"};
-const SHORTS = Object.fromEntries(Object.entries(SHORT_ID).filter(([id]) => D.inst[id]).map(([id, s]) => [D.inst[id].n, s]));
-function shortName(n) { if (SHORTS[n]) return SHORTS[n]; const m = n.match(/\(([^)]+)\)\s*$/); return m && m[1].length < 26 ? m[1] : n.split(" – ")[0].slice(0, 26); }
-function highlight() {
-  if (!window._net) return; const {node, link, ls} = window._net;
-  if (!dealFocus && pathFocus) { const k = pathFocus.keep; node.classed("faded", d => !k.has(d.id)); link.classed("faded", l => !(k.has(l.source.id || l.source) && k.has(l.target.id || l.target))); return; }
-  if (dealFocus) { const ds = dealSets(dealFocus, ls); node.classed("faded", d => !ds.keep.has(d.id)); link.classed("faded", l => !ds.hot.has(l)); return; }
-  if (!selected) { node.classed("faded", false); link.classed("faded", false); return; }
-  const nb = new Set([selected]); ls.forEach(l => { const s = l.source.id || l.source, t = l.target.id || l.target; if (s === selected) nb.add(t); if (t === selected) nb.add(s); });
-  node.classed("faded", d => !nb.has(d.id)); link.classed("faded", l => (l.source.id || l.source) !== selected && (l.target.id || l.target) !== selected);
-}
-svg.on("click", e => { if (e.target === svg.node()) { resetPath(); selected = null; dealFocus = null; const had = focusCountry; focusCountry = null; if (had) buildGraph(); highlight(); netIntro(); } });
-function bars(items, color) { const max = Math.max(1, ...items.map(x => x[1]));
-  return items.map(([l, v]) => `<div class="bar"><span>${esc(l)}</span><span class="track"><i style="width:${(100 * v / max).toFixed(1)}%;background:${color}"></i></span><span class="val">${fmt(v)}</span></div>`).join(""); }
-function dealList(ds, n = 12) { return ds.filter(dealOk).sort((a, b) => b.v - a.v).slice(0, n).map(d => `<div class="deal">${esc(d.t)}<div class="meta">${esc(shortName(instName(d.i)))}, ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? ", " + esc(d.y) : ", no date"}, ${esc(d.n)} · <span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.e ? " (estimated share)" : ""}${d.gu ? ` · <span style="color:var(--t-eu)" title="${esc(d.gu)}">EU EFSD+ guarantee</span>` : ""} <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join(""); }
-function panel(n) {
-  const id = n.id.slice(2), p = $("#netpanel");
-  const nb = D.links.filter(l => l.s === n.id || l.t === n.id).map(l => [nodeById[l.s === n.id ? l.t : l.s], l]).filter(x => x[0]);
-  let html = `<h2>${esc(n.l)}</h2><div class="meta">${esc(KIND[n.k].label)}${n.t ? " · " + esc(TYPELABEL[n.t]) : ""}</div>`;
-  const period = SINCE ? `since ${SINCE} (deals without a date left out)` : "since 1999";
-  if (n.v) html += `<div class="big">${fmt(n.v)}</div><div class="hint">attributed to Franc Zone countries ${period}</div>`;
-  else if (SINCE && ORIG_V[n.id]) html += `<div class="big">€0</div><div class="hint">no deals with a published amount ${period}; all years: ${fmt(ORIG_V[n.id])}</div>`;
-  const grp = k => nb.filter(([m, l]) => m.k === k && l.v).sort((a, b) => b[1].v - a[1].v).slice(0, 10).map(([m, l]) => [m.l.length > 40 ? m.l.slice(0, 38) + "…" : m.l, l.v]);
-  if (n.k === "institution" && id === "ebrd") {
-    const ds = D.deals.filter(d => d.i === "ebrd"), withEU = ds.filter(d => d.eu && Object.keys(d.eu).length), noEU = ds.filter(d => !(d.eu && Object.keys(d.eu).length));
-    html += `<h3>EU capital in the EBRD</h3><p class="hint">The EU (3.03%), the EIB (3.03%) and the 27 member states (about 48.4%) together hold ${(D.ebrd.share * 100).toFixed(1)}% of the EBRD's capital, which backs all its lending. The link to the European Union is weighted by that share: ${fmt(n.v * D.ebrd.share)} of ${fmt(n.v)}, an estimate based on shareholding. <a href="${esc(D.ebrd.src)}" target="_blank" rel="noopener" style="color:var(--accent)">Source</a></p>
-      <h3>Projects naming EU or member-state money (${withEU.length})</h3>` + (withEU.length ? withEU.map(d => `<div class="deal"><b>${esc(d.t)}</b> <span class="amt">${fmt(d.v)}</span><div class="meta">EU side named: ${Object.keys(d.eu).map(k => esc(shortName(instName(k)))).join(", ")}</div>` +
-        [...new Set(Object.values(d.eu))].slice(0, 2).map(q => `<div class="meta">“${esc(q)}”</div>`).join("") + `<div class="meta"><a href="${esc(d.psd)}" target="_blank" rel="noopener">EBRD project page</a></div></div>`).join("") : `<p class="hint">None.</p>`) +
-      `<h3>Projects with no EU money named (${noEU.length})</h3><p class="hint">Financed from the EBRD's own resources; EU capital is involved only through the shareholding above.</p>` + dealList(noEU, Infinity);
-  } else if (n.k === "institution") {
-    const ds = D.deals.filter(d => d.i === id);
-    html += `<h3>Countries</h3>${bars(grp("country"), css("--waemu"))}<h3>Sectors</h3>${bars(grp("sector"), css("--k-sec"))}`;
-    if (grp("agency").length) html += `<h3>EU funds entrusted to implementing agencies</h3>${bars(grp("agency"), css("--k-ag"))}`;
-    const co = D.cofin.filter(c => c.m.some(m => m[0] === id)).slice(0, 6);
-    if (co.length) html += `<h3>Co-financed projects</h3>` + co.map(c => `<div class="deal">${c.m.map(m => esc(shortName(instName(m[0])))).filter((v,i,a) => a.indexOf(v) === i).join(" + ")} ${cofEv(c)}</div>`).join("");
-    const inP = ds.filter(dealOk), noAmt = inP.filter(d => !d.v).length;
-    html += `<h3>All deals (${inP.length.toLocaleString("en")})</h3><p class="hint">Every deal ${SINCE ? "since " + SINCE + " (undated deals left out)" : "since 1999"}, largest first${noAmt ? `; ${noAmt} without a published amount ${noAmt === 1 ? "is" : "are"} at the end` : ""}. Each links to its source record.</p>${dealList(ds, Infinity)}`;
-  } else if (n.k === "country") {
-    const secs = Object.entries(csecNow(id)).sort((a, b) => b[1] - a[1]);
-    html += `<h3>Sectors it receives money in</h3>` + (secs.length ? bars(secs.slice(0, 11).map(([s, v]) => [s, v]), css("--k-sec")) : `<p class="hint">No sector recorded.</p>`) +
-      `<p class="hint">To see sectors on the network, switch on the Sectors button.</p>` +
-      `<h3>Institutions</h3>${bars(grp("institution"), css("--t-dfi"))}<h3>Largest deals</h3>${dealList(D.deals.filter(d => d.c.includes(id)))}`;
-  } else if (n.k === "memberstate") {
-    html += `<h3>Institutions</h3>${bars(grp("institution"), css("--t-dfi"))}`;
-    const ags = nb.filter(([m]) => m.k === "agency").map(([m]) => m);
-    if (ags.length) html += `<h3>Its agencies implementing EU funds</h3>` + ags.map(m => `<div class="deal">${esc(m.l)} <span class="meta">implements ${fmt(m.v)} of EU money in the Franc Zone, counted under the EU, not under ${esc(n.l)}</span></div>`).join("");
-  } else if (n.k === "sector") {
-    html += `<h3>Institutions</h3>${bars(grp("institution"), css("--t-dfi"))}<h3>Largest deals</h3>${dealList(D.deals.filter(d => d.s === id))}`;
-  } else if (n.k === "agency") {
-    const msn = nb.find(([m]) => m.k === "memberstate");
-    html += `<p class="hint">${msn ? `A public agency of ${esc(msn[0].l)}. ` : ""}EU money (Commission, EU Trust Fund for Africa, blending, EU-AITF) entrusted to this agency to implement; counted under the EU, not under ${msn ? esc(msn[0].l) : "the member state"}. Its own national budget is not in this network.</p><h3>From</h3>${bars(grp("institution"), css("--t-eu"))}<h3>Largest EU-funded deals it implements</h3>${dealList(D.deals.filter(d => d.g === id))}`;
-  } else if (n.k === "contractor") {
-    const key = g => "x:" + g.normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-|-$/g, "").slice(0, 60);
-    const cs = (D.contracts || []).filter(c => (c.g || []).some(([g]) => key(g) === n.id));
-    const eu = cs.filter(c => c.eu), others = cs.filter(c => !c.eu);
-    const sum = xs => xs.reduce((t, c) => t + (c.v || 0) / (c.parts || 1), 0);
-    const ctry = [...new Set(cs.map(c => (D.countries[c.c] || {}).n || c.c))];
-    html += `<p class="hint">${esc(n.l)} won ${cs.length} contract${cs.length === 1 ? "" : "s"} in ${ctry.map(esc).join(", ")}, alone or in consortia; subsidiaries are grouped under their parent company.</p>
-      <h3>Paid with European public money</h3><div class="big" style="font-size:20px">${fmt(sum(eu))}</div><div class="hint">${eu.length} contract${eu.length === 1 ? "" : "s"}</div>
-      <h3>Paid by others: national budgets, World Bank credits</h3><div class="big" style="font-size:20px;color:#d7a86e">${fmt(sum(others))}</div>
-      <div class="hint">${others.length} contract${others.length === 1 ? "" : "s"}. <b>Not European public money</b>: shown as context only, and drawn in sand-coloured lines on the network.</div>
-      <h3>Contracts</h3>` +
-      cs.sort((a, b) => (b.eu - a.eu) || (b.v - a.v)).map(c => `<div class="deal">${esc(c.o || c.p)}<div class="meta">${esc((D.countries[c.c] || {}).n || c.c)}${c.d ? ", " + esc(c.d) : ""}${c.proj ? " · " + esc(c.proj) : ""}</div>
-        <div class="meta" style="color:${c.eu ? "var(--accent)" : "#d7a86e"}"><b>Paid by:</b> ${esc(c.paid || "AFD (European public money)")}</div>
-        <div class="meta">Contract holder: ${esc(c.f)} · <span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners: share credited here ${fmt(c.v / c.parts)} (estimate)` : ""}${c.flag ? " · amount read as euros (entered in the thousand-euro column)" : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") +
-      `<p class="hint">Sources: AFD open data (contracts financed by AFD with EU participation) and the procurement scraper (national portals and World Bank awards). A firm is linked to a European institution only for contracts that institution paid.</p>`;
-  } else if (n.k === "framework") {
-    html += `<p class="hint">${esc(n.fk)}. Frameworks carry no amounts in this network: the money appears in the deals of the institutions involved.</p><h3>Linked to</h3>` +
-      nb.map(([m]) => `<div class="deal">${esc(m.l)} <span class="meta">${esc(KIND[m.k].label)}</span></div>`).join("") + (n.src ? `<p><a href="${esc(n.src)}" target="_blank" rel="noopener">Source</a></p>` : "");
-  }
-  p.innerHTML = html;
-}
-function netIntro() {
-  const inPeriod = D.deals.filter(dealOk), tot = inPeriod.reduce((s, d) => s + d.v, 0);
-  $("#netpanel").innerHTML = `<h2>The network</h2><p class="hint">European public financial institutions (development banks, DFIs, promotional banks, export credit agencies, EU institutions) and World Bank trust funds financed by European donors, linked to the 14 CFA franc countries they finance since 1999, to their member states, and to the agencies that implement EU funds.</p>
-    <div class="big">${fmt(tot)}</div><div class="hint">${inPeriod.length.toLocaleString("en")} deals from ${new Set(inPeriod.map(d => d.i)).size} institutions in scope${SINCE ? ", signed or started since " + SINCE + " (undated deals left out)" : ""}</div>
-    <div class="hint">Same total and rules as the tracker's header (investment and development finance since 1999; EU humanitarian aid and foreign-policy grants excluded). ${D.data_status === "live"
-      ? `Tracker data of ${esc(D.generated)}, read at this build.`
-      : `<span style="color:#ffc9a8">Using a saved copy of the tracker data of ${esc(D.generated)}: this site is not connected to the tracker, so its total may differ. Set TRACKER_SITE_URL in network.py.</span>`}</div>
-    <h3>How to read it</h3><p class="hint">Click in this order: (1) a member state or EU body, (2) one of its institutions, (3) a beneficiary country. The panel then shows only that institution's deals in that country, with sectors, contractors and frameworks to open if you want them, and a Download Excel button. Click any other dot for its details and sources. Click empty space to clear. Use the buttons to add sectors or frameworks, "Since" to look at a period, and the search box to find an actor or a deal.</p>
-    ${D.site ? `<p><a href="${esc(D.site)}" target="_blank" rel="noopener" style="color:var(--accent)">Open the EU-CFA Public finance tracker</a></p>` : ""}`;
-}
-netIntro();
-
-// ---------- SEARCH
-const NS = $("#nsearch"), NR = $("#nresults");
-const fold = s => String(s || "").normalize("NFKD").replace(/[\u0300-\u036f]/g, "").toLowerCase();
-const KLAB = {institution: "Institution", memberstate: "Member state", country: "Country", sector: "Sector", agency: "Implementing agency", contractor: "Contractor", framework: "Framework"};
-const setChip = (key, on) => { const c = document.querySelector(`#layers .chip[data-key="${key}"]`); if (c) c.setAttribute("aria-pressed", String(on)); };
-function revealNode(id, keepPanel) {
-  if (!keepPanel) dealFocus = null;
-  const n = D.nodes.find(x => x.id === id); if (!n) return;
-  let changed = false;
-  if (n.k === "institution" && !typeOn[n.t]) { typeOn[n.t] = true; setChip("t:" + n.t, true); changed = true; }
-  if (["agency", "contractor", "sector", "framework"].includes(n.k) && !layers[n.k]) { layers[n.k] = true; setChip("l:" + n.k, true); changed = true; }
-  if (SINCE && !n.v && n.k !== "memberstate") { SINCE = 0; $("#since").value = "0"; changed = true; }
-  if (n.k === "contractor" && CPAY !== "all" && !(D.contracts || []).some(c => cpayOk(c) && (c.g || []).some(([g]) => xkey(g) === id))) { CPAY = "all"; changed = true; }
-  if (n.k === "contractor") $("#cpay").value = CPAY;   // the menu shows what is now on the network   // not active in the chosen period: show all years
-  if (changed) buildGraph();
-  selected = id;
-  if (!keepPanel) panel(nodeById[id] || n);
-  if (USE3D && G3) { const g = G3.graphData().nodes.find(x => x.id === id); if (g) setHover(g, true); } else highlight();
-}
-function dealPanel(d) {
-  $("#netpanel").innerHTML = `<h2>${esc(d.t)}</h2><div class="meta">Deal · ${esc(instName(d.i))}</div><div class="big">${fmt(d.v)}</div>
-    <div class="hint">${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")} · ${d.y ? esc(d.y) : "no date"} · ${esc(d.n)}${d.s ? " · " + esc(d.s) : ""}${d.e ? " · estimated share" : ""}</div>
-    ${d.gu ? `<h3>EU guarantee</h3><p class="hint">Covered by an ${esc(d.gu)}. The EU covers part of the risk; the amount shown is the institution's own investment, not additional EU money.</p>` : ""}
-    ${d.eu && Object.keys(d.eu).length ? `<h3>EU or member-state money named</h3>` + [...new Set(Object.values(d.eu))].slice(0, 2).map(q => `<div class="meta">“${esc(q)}”</div>`).join("") : ""}
-    <p><a href="${esc(d.u)}" target="_blank" rel="noopener" style="color:var(--accent)">Source record</a></p>
-    <p class="hint">On the network, the institution and the country${d.c.length === 1 ? "" : "s"} of this deal are lit up. Click empty space to clear.</p>`;
-  resetPath(); dealFocus = d;
-  revealNode("i:" + d.i, true);
-  if (USE3D && G3) setHover(null); else highlight();
-}
-let stimer;
-NS.addEventListener("input", () => { clearTimeout(stimer); stimer = setTimeout(runSearch, 120); });
-NS.addEventListener("keydown", e => { if (e.key === "Escape") { NR.hidden = true; NS.blur(); } if (e.key === "Enter") { const b = NR.querySelector("button"); if (b) b.click(); } });
-document.addEventListener("click", e => { if (!e.target.closest(".nsearch")) NR.hidden = true; });
-function runSearch() {
-  const q = fold(NS.value.trim()); if (q.length < 2) { NR.hidden = true; return; }
-  const rank = (a, b, la, lb, va, vb) => (fold(la).startsWith(q) ? 0 : 1) - (fold(lb).startsWith(q) ? 0 : 1) || vb - va;
-  const actors = D.nodes.filter(n => fold(n.l).includes(q)).sort((a, b) => rank(a, b, a.l, b.l, ORIG_V[a.id] || 0, ORIG_V[b.id] || 0)).slice(0, 8);
-  const deals = D.deals.filter(d => fold(d.t).includes(q)).sort((a, b) => b.v - a.v).slice(0, 8);
-  NR.innerHTML = (!actors.length && !deals.length) ? `<div class="grp">No match</div>` :
-    (actors.length ? `<div class="grp">Actors</div>` + actors.map(n => `<button data-a="${esc(n.id)}">${esc(n.l)}<span class="k">${esc(KLAB[n.k] || n.k)}${n.t ? " · " + esc(TYPELABEL[n.t] || n.t) : ""}</span></button>`).join("") : "") +
-    (deals.length ? `<div class="grp">Deals</div>` + deals.map(d => `<button data-d="${esc(d.id)}">${esc(d.t.slice(0, 90))}<span class="k">${esc(shortName(instName(d.i)))} · ${d.c.map(c => esc((D.countries[c] || {}).n || c)).join(", ")}${d.y ? " · " + esc(d.y) : ""} · ${fmt(d.v)}</span></button>`).join("") : "");
-  NR.hidden = false;
-  NR.querySelectorAll("button[data-a]").forEach(b => b.onclick = () => { NR.hidden = true; revealNode(b.dataset.a, true); clickNode(nodeById[b.dataset.a]); });
-  NR.querySelectorAll("button[data-d]").forEach(b => b.onclick = () => { NR.hidden = true; const d = D.deals.find(x => x.id === b.dataset.d); if (d) dealPanel(d); });
-}
-
-// ---------- OVERLAP
-function drawMatrix() {
-  const n = +$("#ovn").value, jac = $("#ovm").value === "jac", M0 = jac ? D.mjac : D.mco;
-  const pos = Object.fromEntries(D.top.map((id, k) => [id, k])), val = (a, b) => M0[pos[a]][pos[b]];
-  let ids = D.top.slice(0, n);                                      // the n largest institutions
-  const avg = Object.fromEntries(ids.map(a => [a, ids.filter(b => b !== a).reduce((t, b) => t + val(a, b), 0) / Math.max(1, ids.length - 1)]));
-  if ($("#ovo").value === "avg") ids = ids.slice().sort((a, b) => avg[b] - avg[a] || pos[a] - pos[b]);   // most overlapping first
-  const M = ids.map(a => ids.map(b => val(a, b)));
-  const max = Math.max(1, ...ids.flatMap((a, i) => ids.map((b, j) => i === j ? 0 : M[i][j])));
-  const col = v => `rgba(64,232,255,${(0.1 + 0.9 * (v / max)).toFixed(3)})`;
-  let h = `<p class="hint" style="max-width:760px;margin:0 0 10px">${jac
-    ? "Overlap %: of all the country–sector combinations where at least one of the two institutions is active, the share where both are. 0% = never in the same place on the same topic; 100% = always."
-    : "Co-financed projects: the number of projects that a source states both institutions fund (the publisher's own IATI record, the Commission's blending list or the EBRD's project page). Evidence in the panel."} ${$("#ovo").value === "avg"
-      ? `Institutions are ordered by their average ${jac ? "overlap" : "number of co-financed projects"} with the other ${ids.length - 1} shown, highest first (hover a name for its average).`
-      : "Institutions are ordered by total euros in the Franc Zone, largest first."}</p>`;
-  h += `<table><tr><th></th>${ids.map(b => `<th class="col"><div>${esc(shortName(instName(b)))}</div></th>`).join("")}</tr>`;
-  ids.forEach((a, i) => { h += `<tr><th style="text-align:right" title="${esc(instName(a))}: average ${jac ? "overlap " + avg[a].toFixed(1) + "%" : avg[a].toFixed(1) + " co-financed projects"} with the other ${ids.length - 1} institutions shown">${esc(shortName(instName(a)))}</th>` + ids.map((b, j) => {
-      const v = M[i][j];
-      if (i === j) return `<td class="diag" style="background:${css(TYPEVAR[(D.inst[a] || {}).t] || "--t-dfi")};color:#000" title="${esc(instName(a))}">●</td>`;
-      const pn = D.pairn[a + "|" + b] || [0, 0];
-      const tip = jac ? `${shortName(instName(a))} and ${shortName(instName(b))}: ${v}% overlap (both active in ${pn[0]} of the ${pn[1]} country–sector combinations where either is active)`
-                      : `${shortName(instName(a))} and ${shortName(instName(b))}: ${v} co-financed project${v === 1 ? "" : "s"}`;
-      return `<td data-a="${a}" data-b="${b}" style="background:${v ? col(v) : "transparent"}" title="${esc(tip)}">${v ? v : ""}</td>`; }).join("") + "</tr>"; });
-  $("#matrix").innerHTML = h + "</table>";
-  // size the squares so the matrix fills the space left by the labels and the explanation
-  const box = $("#matrix"), tab = box.querySelector("table"), rowLab = tab.querySelector("tr:nth-child(2) th"), colLab = tab.querySelector("th.col");
-  const note = box.querySelector(".hint"), cs = getComputedStyle(box);
-  const avW = box.clientWidth - parseFloat(cs.paddingLeft) - parseFloat(cs.paddingRight) - (rowLab ? rowLab.offsetWidth : 200) - 4;
-  const avH = box.clientHeight - parseFloat(cs.paddingTop) - parseFloat(cs.paddingBottom) - (colLab ? colLab.offsetHeight : 150) - (note ? note.offsetHeight + 12 : 0) - 4;
-  const cw = Math.max(22, Math.floor(avW / ids.length)), ch = Math.max(20, Math.floor(avH / ids.length));   // cells fill the width and the height
-  box.querySelectorAll("td").forEach(td => { td.style.width = td.style.minWidth = cw + "px"; td.style.height = ch + "px"; td.style.fontSize = Math.min(15, Math.max(9.5, Math.min(cw, ch) * 0.36)) + "px"; });
-  $("#matrix").querySelectorAll("td[data-a]").forEach(td => td.onclick = () => pairPanel(td.dataset.a, td.dataset.b));
-}
-$("#ovm").onchange = drawMatrix;
-$("#ovo").onchange = drawMatrix;
-$("#ovn").onchange = drawMatrix;
-function pairPanel(a, b) {
-  const key = D.pairs[a + "|" + b] ? a + "|" + b : b + "|" + a, rows = D.pairs[key] || [], flip = key !== a + "|" + b;
-  const co = D.cofin.filter(c => c.m.some(m => m[0] === a) && c.m.some(m => m[0] === b));
-  $("#ovlpanel").innerHTML = `<h2>${esc(shortName(instName(a)))} and ${esc(shortName(instName(b)))}</h2>
-    <div class="big">${(D.pairn[a + "|" + b] || [0, 0])[1] ? Math.round(100 * D.pairn[a + "|" + b][0] / D.pairn[a + "|" + b][1]) : 0}% overlap</div>
-    <p class="hint">Both are active in ${(D.pairn[a + "|" + b] || [0])[0]} of the ${(D.pairn[a + "|" + b] || [0, 0])[1]} country–sector combinations where at least one of them works. They co-finance ${co.length} project${co.length === 1 ? "" : "s"} (listed below).</p>
-    <h3>Shared countries and sectors</h3>` + (rows.length ? rows.map(r => `<div class="deal">${esc((D.countries[r[0]] || {}).n || r[0])}, ${esc(r[1])}<div class="meta">${esc(shortName(instName(flip ? b : a)))} <span class="amt">${fmt(r[2])}</span>, ${esc(shortName(instName(flip ? a : b)))} <span class="amt">${fmt(r[3])}</span></div></div>`).join("") : `<p class="hint">None.</p>`) +
-    `<h3>Co-financed projects</h3>` + (co.length ? co.map(cofinHtml).join("") : `<p class="hint">No project found in both records.</p>`);
-}
-function cofinHtml(c) { return `<div class="deal"><b>${c.m.map(m => esc(shortName(instName(m[0])))).filter((v,i,a) => a.indexOf(v) === i).join(" + ")}</b>, ${c.c.map(x => esc((D.countries[x] || {}).n || x)).join(", ")}
-` + c.m.filter(m => m[3] !== null).map(m => `<div class="meta">· ${esc(shortName(instName(m[0])))}: ${esc(m[1])}${m[2] ? " (" + esc(m[2]) + ")" : ""} <span class="amt">${m[3] ? fmt(m[3]) : "amount not published"}</span> <a href="${esc(m[4])}" target="_blank" rel="noopener">source</a></div>`).join("") + cofEv(c) + `</div>`; }
-// the statement that two institutions fund the same project, with its source
-function cofEv(c) { return (c.ev || []).map(e => `<div class="meta">· ${esc(shortName(instName(e.i)))} named as co-funder${e.as && e.as !== e.i ? " (as “" + esc(e.as.replace(/^[A-Z]{2}(-[A-Z0-9]+)+\s+/, "")) + "”)" : ""}: ${esc(e.e)} <a href="${esc(e.u)}" target="_blank" rel="noopener">source</a></div>`).join(""); }
-function ovlIntro() {
-  $("#ovlpanel").innerHTML = `<h2>Overlap</h2><p class="hint">Two measures, chosen with "Measure": the overlap %, the share of the country–sector combinations where at least one of two institutions is active in which both are; and the number of projects that a source states both fund. The diagonal marks each institution. Click a cell for the shared countries and sectors and the projects both finance.</p>
-    <h3>Co-financed projects (${D.cofin.length})</h3><p class="hint">Only projects where a source states that two or more European institutions fund the same project: the publisher's own IATI record naming another institution as a funder, the Commission's list of blending operations (EU grant and lead finance institution), or the EBRD's project page. Similar titles, shared places or shared sectors are never counted. The statement and its source are shown with each project.</p>` + D.cofin.slice(0, 25).map(cofinHtml).join("");
-}
-ovlIntro();
-
-// ---------- EVENTS
-const CATVAR = {"Monetary":"--c-mon","Politics & security":"--c-pol","EU–Africa policy":"--c-eu","Financing instrument":"--c-fin","Summit / meeting":"--c-meet"};
-const catOn = Object.fromEntries(Object.keys(CATVAR).map(c => [c, true]));
-let evCountry = "ALL";
-const evt = $("#evtools");
-evt.innerHTML = `<label class="ctl">Country <select id="evc"><option value="ALL">All 14 countries</option>${Object.entries(D.countries).filter(([k]) => k.length === 2 && k !== "XW" && k !== "XC").map(([k, c]) => `<option value="${k}">${esc(c.n)}</option>`).join("")}</select></label>`;
-Object.keys(CATVAR).forEach(c => { const b = document.createElement("button"); b.className = "chip"; b.setAttribute("aria-pressed", "true");
-  b.innerHTML = `<span class="sw" style="background:${css(CATVAR[c])}"></span>${c}`; b.onclick = () => { catOn[c] = !catOn[c]; b.setAttribute("aria-pressed", catOn[c]); drawEvents(); }; evt.append(b); });
-$("#evc").onchange = e => { evCountry = e.target.value; drawEvents(); };
-// ---------- monthly review: the biggest deals each tracker update added
-let reviewMonth = null;
-function monthlyReview() {
-  const R = D.review || [], base = R.find(r => r.baseline), months = {};
-  R.filter(r => !r.baseline).forEach(r => { const k = r.generated.slice(0, 7), o = months[k] || (months[k] = {n: 0, total: 0, top: [], dates: []});
-    o.n += r.n; o.total += r.total; o.top.push(...(r.top || [])); o.dates.push(r.generated);
-    o.rn = (o.rn || 0) + (r.recent_n || 0); o.rt = (o.rt || 0) + (r.recent_total || 0); o.reid = (o.reid || 0) + (r.reid || 0); });
-  const keys = Object.keys(months).sort().reverse();
-  const head = `<h2 style="margin:0 0 4px">Monthly review: biggest deals added to the tracker</h2>`;
-  if (!keys.length) return head + `<p class="hint">The review starts with the tracker's next update. Starting point recorded with the tracker data of ${esc(base ? base.generated : D.generated)}: ${(base ? base.n : D.deals.length).toLocaleString("en")} deals, ${fmt(base ? base.total : D.deals.reduce((s, d) => s + d.v, 0))}. Each later update will show how many deals it added, their total amount and the 15 largest.</p>`;
-  if (!reviewMonth || !months[reviewMonth]) reviewMonth = keys[0];
-  const m = months[reviewMonth], top = m.top.slice().sort((a, b) => b[4] - a[4]).slice(0, 15);
-  const label = k => new Date(k + "-01T00:00:00").toLocaleDateString("en-GB", {month: "long", year: "numeric"});
-  return head + `<label class="ctl revm">Month <select id="revm">${keys.map(k => `<option value="${k}"${k === reviewMonth ? " selected" : ""}>${label(k)}</option>`).join("")}</select></label>
-    <p><span class="big">${fmt(m.total)}</span> <span class="hint">added in ${m.n.toLocaleString("en")} new deal${m.n === 1 ? "" : "s"} by the tracker update${m.dates.length > 1 ? "s" : ""} of ${m.dates.map(esc).join(", ")}:
-      <b>${fmt(m.rt || 0)}</b> in ${m.rn || 0} recently signed deal${m.rn === 1 ? "" : "s"} (signed this year or last), and ${fmt(m.total - (m.rt || 0))} in ${m.n - (m.rn || 0)} older deal${m.n - (m.rn || 0) === 1 ? "" : "s"} that their source published only now.
-      ${m.reid ? `${m.reid} record${m.reid === 1 ? " that its source" : "s that their sources"} merely re-published under a new identifier ${m.reid === 1 ? "is" : "are"} not counted.` : ""}</span></p>` +
-    (top.length ? `<div class="revwrap"><table class="revtab"><tr><th>#</th><th>Deal</th><th>Institution</th><th>Countries</th><th>Year</th><th>Type</th><th>Amount</th></tr>` +
-      top.map((t, i) => `<tr><td>${i + 1}</td><td><a href="${esc(t[5])}" target="_blank" rel="noopener">${esc(t[1])}</a></td><td>${esc(shortName(instName(t[0])))}</td><td>${t[2].map(c => esc((D.countries[c] || {}).n || c)).join(", ")}</td><td>${esc(t[3] || "–")}</td><td>${t[8] === undefined ? "" : t[8] ? "Recently signed" : "Older, newly published"}</td><td class="amt">${fmt(t[4])}</td></tr>`).join("") + `</table></div>`
-      : `<p class="hint">No new deals in this update.</p>`);
-}
-function drawEvents() {
-  const evs = D.events.filter(e => catOn[e.cat] !== false && (evCountry === "ALL" || e.cc.includes("ALL") || e.cc.includes(evCountry)));
-  const types = Object.keys(TYPEVAR), key = evCountry === "ALL" ? "ALL" : evCountry;
-  const ys = D.years, stack = ys.map((y, i) => types.map(t => ((D.timeline[key + "|" + t] || [])[i]) || 0));
-  const W = Math.max(600, $("#evmain").clientWidth - 40), H = 260, pad = {l: 56, r: 10, t: 14, b: 26};
-  const x = d3.scaleBand().domain(ys).range([pad.l, W - pad.r]).padding(0.15), ymax = d3.max(stack, s => d3.sum(s)) || 1;
-  const y = d3.scaleLinear().domain([0, ymax]).nice().range([H - pad.b, pad.t]);
-  let svgs = `<svg width="${W}" height="${H}" role="img" aria-label="European commitments per year with events">`;
-  y.ticks(4).forEach(t => svgs += `<line x1="${pad.l}" x2="${W - pad.r}" y1="${y(t)}" y2="${y(t)}" stroke="#163746"/><text x="${pad.l - 6}" y="${y(t) + 4}" text-anchor="end" fill="#8db1c0" font-size="11">${fmt(t)}</text>`);
-  ys.forEach((yr, i) => { let acc = 0; types.forEach((t, j) => { const v = stack[i][j]; if (!v) return;
-    svgs += `<rect x="${x(yr)}" width="${x.bandwidth()}" y="${y(acc + v)}" height="${y(acc) - y(acc + v)}" fill="${css(TYPEVAR[t])}"><title>${yr}, ${TYPELABEL[t]}: ${fmt(v)}</title></rect>`; acc += v; });
-    if (i % 3 === 0) svgs += `<text x="${x(yr) + x.bandwidth() / 2}" y="${H - 8}" text-anchor="middle" fill="#8db1c0" font-size="11">${yr}</text>`; });
-  evs.forEach(e => { const yr = +e.d.slice(0, 4); if (!ys.includes(yr)) return; const cx = x(yr) + x.bandwidth() * ((+e.d.slice(5, 7) || 6) / 12);
-    svgs += `<line x1="${cx}" x2="${cx}" y1="${pad.t}" y2="${H - pad.b}" stroke="${css(CATVAR[e.cat] || "--accent")}" stroke-dasharray="2 3"><title>${esc(e.d)}: ${esc(e.t)}</title></line><circle cx="${cx}" cy="${pad.t + 2}" r="4" fill="${css(CATVAR[e.cat] || "--accent")}"><title>${esc(e.d)}: ${esc(e.t)}</title></circle>`; });
-  svgs += `</svg>`;
-  const up = evs.filter(e => e.st !== "past"), past = evs.filter(e => e.st === "past").reverse();
-  const reviewHtml = monthlyReview();
-  const row = e => `<div class="ev ${e.st !== "past" ? "up" : ""}"><div class="d">${esc(e.d)}${e.e ? "<br>to " + esc(e.e) : ""}</div><div><span class="badge" style="border-color:${css(CATVAR[e.cat] || "--line-hi")}">${esc(e.cat)}</span>${e.st !== "past" ? `<span class="badge">${esc(e.st)}</span>` : ""}<b>${esc(e.t)}</b><div class="meta">${esc(e.x)}</div><div class="meta">${e.cc.includes("ALL") ? "All countries" : e.cc.map(c => esc((D.countries[c] || {}).n || c)).join(", ")} · <a href="${esc(e.u)}" target="_blank" rel="noopener">source</a></div></div></div>`;
-  $("#evmain").innerHTML = reviewHtml + `<h2 style="margin:26px 0 4px">European commitments per year${evCountry === "ALL" ? "" : " in " + esc(D.countries[evCountry].n)}, with events</h2>
-    <p class="hint">Bars: euros committed by the institutions in scope, by year of signature or start (undated deals left out). Dashed lines: events, coloured by category; hover for details.</p>${svgs}
-    <h2>Coming up (${up.length})</h2>${up.map(row).join("") || `<p class="hint">No upcoming event in this selection.</p>`}<h2>Past events (${past.length})</h2>${past.map(row).join("")}`;
-  const rv = $("#revm"); if (rv) rv.onchange = e => { reviewMonth = e.target.value; drawEvents(); };
-  const tot = ys.map((yr, i) => [yr, d3.sum(stack[i])]);
-  const before = (y0, y1) => d3.sum(tot.filter(([yr]) => yr >= y0 && yr <= y1), t => t[1]);
-  $("#evpanel").innerHTML = `<h2>Events</h2><p class="hint">Summits, monetary reforms, coups and sanctions, and new financing instruments since the 1999 euro peg, plus scheduled meetings. Every event links its source; the list lives in data/events.csv and can be edited on GitHub.</p>
-    <h3>Commitments by period${evCountry === "ALL" ? "" : " (" + esc(D.countries[evCountry].n) + ")"}</h3>` +
-    bars([["1999–2009", before(1999, 2009)], ["2010–2019", before(2010, 2019)], ["2020–2022", before(2020, 2022)], ["2023 onward", before(2023, 2100)]], css("--accent")) +
-    (D.warnings.length ? `<h3>Build warnings</h3>` + D.warnings.map(w => `<div class="warn">${esc(w)}</div>`).join("") : "");
-}
-
-// ---------- SOURCES
+document.getElementById("reset").onclick = () => {
+  Object.assign(state, {types:defaultTypes(), kinds:new Set(KINDS.map(k => k[0])), part:"", ms:"", inst:"",
+    cc:new Set(Object.keys(DATA.countries)), ins:"", yr:"", focus:null, est:true, q:""});
+  document.getElementById("q").value = "";
+  document.getElementById("f-est").checked = true;
+  document.querySelectorAll("#f-cc .chip").forEach(c => c.setAttribute("aria-pressed","true"));
+  ["f-ms","f-inst","f-ins","f-yr","f-part"].forEach(id => document.getElementById(id).value = "");
+  // chip groups hold their own Set references, so rebuild them
+  ["f-type","f-kind"].forEach(id => document.getElementById(id).innerHTML = "");
+  chipGroup(document.getElementById("f-type"), TYPES, state.types);
+  chipGroup(document.getElementById("f-kind"), KINDS, state.kinds);
+  update();
+};
+document.getElementById("gen").textContent = DATA.generated;
+document.getElementById("r-sync").textContent = DATA.generated;
+document.getElementById("r-rec").textContent = DATA.investments.length.toLocaleString("en") + " deals, " + PROG.length + " programmes";
 (() => {
-  const row = s => `<div class="deal"><b>${esc(s.name)}</b><div class="meta">${esc(s.provider)} · ${esc(s.method)}${s.records ? " · " + s.records.toLocaleString("en") + " deals" : ""}</div>
-    <div class="meta">${esc(s.provides)}</div><div class="meta">Licence: ${esc(s.licence)}${s.url ? ` · <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url.replace(/^https?:\/\//, "").slice(0, 70))}</a>` : ""}</div></div>`;
-  const TS = D.tracker_sources || [], roles = ["Figures", "Regional layer", "Programmes", "Reference", "Recommended next"];
-  const evBad = D.warnings.filter(w => w.startsWith("Event"));
-  const LC = D.tracker_checks || {};
-  $("#sources").innerHTML = `<h2>Sources</h2>
-    <p>Every deal in this network comes from the EU-CFA Public finance tracker and links to the record it came from: click any dot, then "source". Events link their own sources. Below: this site's own sources, then the tracker's full source register.</p>
-    <h2>This site</h2>${D.own_sources.map(row).join("")}
-    <h3>Event sources checked at this build: ${D.events.length - evBad.length} of ${D.events.length} answered normally</h3>${evBad.map(w => `<div class="warn">${esc(w)}</div>`).join("")}
-    <h2>The tracker's sources</h2>` + (TS.length ? roles.map(r => { const rs = TS.filter(s => s.role === r); return rs.length ? `<h3>${esc(r)}</h3>` + rs.map(row).join("") : ""; }).join("") +
-    (LC.checked ? `<h3>Tracker link check: ${LC.ok} of ${LC.checked} cited links answered normally</h3>` + (LC.problems || []).map(([u, c, used]) => `<div class="warn">${esc(c)}: <a href="${esc(u)}" target="_blank" rel="noopener" style="color:inherit">${esc(u.slice(0, 80))}</a> (${esc(used.join("; "))})</div>`).join("") +
-      `<p class="hint">Some sites refuse automated checks (403) but open in a browser; Capacity4dev pages need a login.</p>` : "")
-    : `<p class="hint">The tracker's source register appears here once the tracker has run with its new Sources feature.</p>`);
+  const INVY = Object.fromEntries(DATA.investments.map(i => [i.investment_id, i.year]));
+  const INVT = Object.fromEntries(DATA.investments.map(i => [i.investment_id, (INST[i.institution_id] || {}).type]));
+  let peg = 0, und = 0, other = 0;
+  for (const a of DATA.allocations) {
+    const y = INVY[a.investment_id], v = a.amount_attributed_eur || 0;
+    if (NON_INVESTMENT.has(INVT[a.investment_id])) { other += v; continue; }
+    if (!y) und += v; else if (+y >= (DATA.peg_year || 1999)) peg += v;
+  }
+  document.getElementById("r-total").textContent = fmt(peg + und);
+  document.getElementById("r-und").textContent = und ? `includes ${fmt(und)} in deals with no recorded date` : "";
+  document.getElementById("r-oth").textContent = other ? `Plus ${fmt(other)} in EU humanitarian aid and foreign-policy grants (not in total)` : "";
+  const regTot = (DATA.regional || []).reduce((s, r) => s + (r.amount_eur || 0), 0);
+  document.getElementById("r-reg").textContent = regTot ? `Wider African regional programmes: ${fmt(regTot)} (not in total, see Analysis)` : "";
+})();
+document.getElementById("sources").textContent = "(Data: IATI via d-portal, EIB, Proparco, BIO, DEG, Finnfund, IFU, COFIDES, World Bank, AIIB, ECB exchange rates, curated public sources)";
+document.getElementById("f-est").onchange = e => { state.est = e.target.checked; update(false); };
+(() => {
+  const eu = DATA.institutions.filter(i => i.type !== "Non-EU");
+  const grp = c => eu.filter(i => i.coverage === c && !withData.has(i.institution_id)).map(i => SHORT[i.institution_id] || i.name).join(", ");
+  const parts = [["Programme level only (no deal-level data published)", grp("programme level")],
+                 ["Checked, no Franc Zone deals found in public sources", grp("checked: no Franc Zone deals found")],
+                 ["Not yet found in public sources", grp("manual")]].filter(x => x[1]);
+  document.getElementById("gaps").textContent = parts.map(([l, v]) => `${l}: ${v}.`).join(" ") +
+    " Non-EU actors (World Bank, IFC, African Development Bank Group including the African Development Fund, AIIB) appear only in the overlap analysis and are never added to European totals.";
+})();
+function drawLegend() {
+  const list = state.view === "prog" ? KINDS : TYPES;
+  document.getElementById("legend").innerHTML = list.map(([,l,v]) => `<span><i style="color:var(${v})"></i>${l}</span>`).join("") +
+    `<span class="fz"><i class="box" style="background:var(--land-waemu);border-color:var(--waemu-line)"></i>WAEMU <i class="box" style="background:var(--land-cemac);border-color:var(--cemac-line);margin-left:10px"></i>CEMAC</span>` +
+    `<small>${state.view !== "prog" ? "Line weight grows with the amount invested" : "Lines link participants to the countries a programme covers"}</small>`;
+}
+drawLegend();
+
+// ---------- resizable side panel
+(() => {
+  const app = document.querySelector(".app"), rz = document.getElementById("resizer");
+  const clampW = w => Math.max(340, Math.min(w, window.innerWidth * 0.65, window.innerWidth - 320));
+  const setW = w => { app.style.setProperty("--pw", clampW(w) + "px"); };
+  try { const s = +localStorage.getItem("waemu-panel-w"); if (s) setW(s); } catch (e) {}
+  const save = () => { try { localStorage.setItem("waemu-panel-w", parseInt(getComputedStyle(app).getPropertyValue("--pw")) || 440); } catch (e) {} };
+  let drag = false;
+  rz.addEventListener("pointerdown", e => { drag = true; rz.setPointerCapture(e.pointerId); });
+  rz.addEventListener("pointermove", e => { if (drag) setW(window.innerWidth - e.clientX - 4); });
+  rz.addEventListener("pointerup", () => { drag = false; save(); });
+  rz.addEventListener("keydown", e => {
+    const w = parseInt(getComputedStyle(app).getPropertyValue("--pw")) || 440;
+    if (e.key === "ArrowLeft") { setW(w + 30); save(); } if (e.key === "ArrowRight") { setW(w - 30); save(); }
+  });
 })();
 
-// ---------- ALL ACTORS, by category and in alphabetical order
-function noAmount(n) {   // why an actor shows no euro amount
-  const out = D.links.filter(l => l.s === n.id).map(l => (D.nodes.find(x => x.id === l.t) || {}).k).filter(k => k !== "framework");
-  if (n.k === "memberstate" && out.length && out.every(k => k === "agency")) return "linked through its implementing agency only (it implements EU money)";
-  if (n.k === "memberstate" || n.k === "institution") return "deals recorded, amounts not published";
-  return "no amount published";
+// ---------- map renderers: a 3D globe where the device can draw it, a flat 2D map otherwise
+const el = document.getElementById("globe");
+const features = (() => {
+  // The base map (Natural Earth via world-atlas) draws Crimea inside Russia. Crimea is Ukrainian territory:
+  // remove it from Russia's shape and merge it into Ukraine's, so it shows within Ukraine's internationally recognised borders.
+  let ukraine = null;
+  try {
+    const g = WORLD.objects.countries.geometries, ru = g.find(x => x.id === "643"), ua = g.find(x => x.id === "804");
+    if (ru && ua && ru.type === "MultiPolygon") {
+      const ring = p => topojson.feature(WORLD, {type: "Polygon", arcs: p}).geometry.coordinates[0];
+      const i = ru.arcs.findIndex(p => ring(p).every(q => q[0] > 32 && q[0] < 37 && q[1] > 44 && q[1] < 46.5));
+      if (i >= 0) {
+        const crimea = ru.arcs[i];
+        ru.arcs = ru.arcs.filter((_, k) => k !== i);
+        ukraine = topojson.merge(WORLD, [ua, {type: "Polygon", arcs: crimea}]);
+      }
+    }
+  } catch (e) { ukraine = null; }
+  const fs = topojson.feature(WORLD, WORLD.objects.countries).features.filter(f => f.id !== "010");
+  if (ukraine) fs.forEach(f => { if (f.id === "804") f.geometry = ukraine; });
+  return fs;
+})();
+let pinHover = false;
+const seedOf = s => { let h = 0; for (const ch of s) h = (h * 31 + ch.charCodeAt(0)) % 997; return h / 997; };
+const cur = {textContent: ""};  // cursor readout removed
+const fmtCoord = c => c ? `${Math.abs(c.lat).toFixed(2)}°${c.lat >= 0 ? "N" : "S"} ${Math.abs(c.lng).toFixed(2)}°${c.lng >= 0 ? "E" : "W"}` : "off map";
+function pinElement(d) {
+  const p = document.createElement("div");
+  p.className = "pin" + (d.dest ? " dest" : "") + (d.regional ? " regional" : ""); p.style.setProperty("--c", d.color);
+  p.innerHTML = `<b></b><i></i><span>${esc(d.title)}</span>`;
+  p.setAttribute("role", "button"); p.tabIndex = 0; p.setAttribute("aria-label", d.title);
+  p.onclick = e => { e.stopPropagation(); d.onclick(); };
+  // the globe also listens for pointer events: keep a pin click from reaching the country shape underneath
+  ["pointerdown", "pointerup", "mousedown", "mouseup", "touchstart", "touchend"].forEach(ev => p.addEventListener(ev, e => e.stopPropagation()));
+  p.onkeydown = e => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); d.onclick(); } };
+  p.onpointerenter = () => (pinHover = true);
+  p.onpointerleave = () => (pinHover = false);
+  return p;
 }
-// ---------- TRANSPARENCY: Publish What You Fund's two indices, each shown as a gradient from least to most transparent
-// Aid Transparency Index 2026 (aid agencies and the public-sector side of development banks), entered by hand from
-// publishwhatyoufund.org/the-index/2026/ ; the DFI Transparency Index 2025 scores come from the tracker's data.
-const ATI_2026 = [{id: "eu-intpa", n: "European Commission – DG International Partnerships", s: 85.1},
-                  {id: "afd", n: "Agence Française de Développement (AFD)", s: 66.9},
-                  {id: "ebrd", n: "EBRD – public-sector portfolio", s: 59.2},
-                  {id: "ebrd", n: "EBRD – private-sector portfolio", s: 55.3},
-                  {id: "a:AICS", n: "AICS – Italian Agency for Development Cooperation (implementing agency)", s: 63.1},
-                  {id: "a:AECID", n: "AECID – Spanish Agency for International Development Cooperation (implementing agency)", s: 62.7},
-                  {id: "a:GIZ", n: "GIZ – German development cooperation, BMZ (implementing agency)", s: 59.7}];
-function trBars(rows, label) {
-  const color = v => `hsl(${Math.round(Math.max(0, Math.min(100, v)) * 1.2)}, 70%, 48%)`;
-  const best = rows[0];
-  return `<div class="trgrad" aria-hidden="true"><span>Least transparent</span><span>Most transparent</span></div>
-    <div class="trbars">` + rows.map(r => `<div class="trrow" title="${esc(r.n)}: ${r.s}/100${r.sov != null ? ` (public-sector portfolio: ${r.sov}/100)` : ""}">
-      <div class="trname">${esc(r.n.length > 52 ? r.n.slice(0, 50) + "…" : r.n)}</div>
-      <div class="trtrack"><div class="trfill" style="width:${r.s}%;background:${color(r.s)}"></div><div class="trbest" style="left:${best.s}%" title="Best European score in this index: ${esc(best.n)}, ${best.s}/100"></div></div>
-      <div class="trval">${r.s.toFixed(1)}${r.sov != null ? `<span class="meta"> · public ${r.sov.toFixed(1)}</span>` : ""}</div></div>`).join("") + `</div>
-    <p class="hint">The thin white mark shows the best European score in ${label} (${esc(best.n)}, ${best.s}/100).</p>`;
-}
-function transparencySection() {
-  const dfi = Object.entries(D.inst).map(([id, i]) => {
-    const m = String(i.tr || "").match(/([\d.]+)\/100/), sov = String(i.tr || "").match(/public-sector portfolio ([\d.]+)/);
-    return m ? {id, n: i.n, s: +m[1], sov: sov ? +sov[1] : null} : null;
-  }).filter(Boolean).sort((a, b) => b.s - a.s);
-  const ati = ATI_2026.slice().sort((a, b) => b.s - a.s);
-  if (!dfi.length && !ati.length) return "";
-  const assessed = new Set([...dfi.map(r => r.id), ...ati.map(r => r.id)]);
-  const notAssessed = Object.entries(D.inst).filter(([id]) => !assessed.has(id) && D.deals.some(d => d.i === id))
-    .map(([, i]) => i.n).sort((a, b) => a.localeCompare(b, "fr", {sensitivity: "base"}));
-  return `<h2 id="transparency">Transparency of the institutions</h2>
-    <p>How openly each institution discloses what it finances, according to Publish What You Fund's two indices (scores out of 100). The less an institution discloses, the less this network can show: low scores help explain gaps in the data. The two indices use different methods, so their scores should not be compared with each other.</p>
-    <h3>Aid and public finance: <a href="https://www.publishwhatyoufund.org/the-index/2026/" target="_blank" rel="noopener">Aid Transparency Index 2026</a></h3>
-    <p class="hint">Aid agencies and the public-sector side of development banks. Implementing agencies of EU funds in this network are included and marked as such.</p>` +
-    trBars(ati, "the Aid Transparency Index") +
-    (dfi.length ? `<h3>Private-sector finance: <a href="https://www.publishwhatyoufund.org/dfi-index/" target="_blank" rel="noopener">DFI Transparency Index 2025</a></h3>
-    <p class="hint">Development finance institutions' private-sector portfolios. For the EIB and the EBRD, the score of their public-sector portfolio is shown too.</p>` + trBars(dfi, "the DFI Transparency Index") : "") +
-    (notAssessed.length ? `<h3>Not assessed by either index (${notAssessed.length})</h3><p class="hint">${notAssessed.map(esc).join(" · ")}. KfW and the EIB were assessed in the 2024 Aid Transparency Index but are not in the 2026 edition.</p>` : "");
+function webgl2Available() {
+  try { const c = document.createElement("canvas"); return !!(window.WebGL2RenderingContext && c.getContext("webgl2")); } catch (e) { return false; }
 }
 
-function actorDirectory() {
-  const MSN = {FR:"France",DE:"Germany",NL:"Netherlands",BE:"Belgium",FI:"Finland",DK:"Denmark",SE:"Sweden",AT:"Austria",ES:"Spain",IT:"Italy",PT:"Portugal",
-    PL:"Poland",CZ:"Czechia",SK:"Slovakia",HR:"Croatia",GR:"Greece",SI:"Slovenia",HU:"Hungary",RO:"Romania",BG:"Bulgaria",EE:"Estonia",LV:"Latvia",LT:"Lithuania",
-    IE:"Ireland",LU:"Luxembourg",EU:"European Union",INT:"Multilateral (EU-majority)",WBTF:"World Bank trust funds"};
-  const abc = (a, b) => a.l.localeCompare(b.l, "fr", {sensitivity: "base"});
-  const N = D.nodes;
+function makeGlobe() {
+  if (typeof Globe === "undefined") throw new Error("globe library not loaded");
+  if (!webgl2Available()) throw new Error("WebGL 2 not available");
+  const host = document.createElement("div"); host.style.cssText = "position:absolute;top:0;right:0;bottom:0;left:0"; el.append(host);
+  const globe = Globe()(host)
+    .backgroundColor("rgba(0,0,0,0)")
+    .showGraticules(false)
+    .showAtmosphere(true).atmosphereAltitude(0.12)
+    .polygonsData(features)
+    .polygonAltitude(f => WAEMU_NUM[f.id] ? 0.009 : 0.005).polygonSideColor(() => "rgba(0,0,0,0)").polygonsTransitionDuration(0)
+    .polygonLabel(f => WAEMU_NUM[f.id] ? `<div class="tip"><b>${esc(ccName(WAEMU_NUM[f.id]))}</b><br>Click to see what reaches this country</div>`
+      : `<div class="tip">${esc(f.properties.name)}</div>`)
+    .onPolygonClick(f => { if (pinHover) return; if (WAEMU_NUM[f.id]) { state.focus = {cc: WAEMU_NUM[f.id]}; update(); } })
+    .arcStartLat(d => d.sLat).arcStartLng(d => d.sLng).arcEndLat(d => d.eLat).arcEndLng(d => d.eLng)
+    .arcAltitudeAutoScale(0.38)
+    .arcLabel(arcTip)
+    .onArcClick(d => { if (!pinHover) arcClick(d); })
+    .ringLat("lat").ringLng("lng").ringMaxRadius(d => d.r).ringPropagationSpeed(reduceMotion ? 0 : 0.9).ringRepeatPeriod(d => d.period)
+    .ringColor(d => t => rgba(d.color, Math.max(0, 0.75 * (1 - t))))
+    .htmlLat("lat").htmlLng("lng").htmlAltitude(0.012).htmlElement(pinElement)
+    .htmlElementVisibilityModifier((elm, visible) => { elm.style.opacity = visible ? 1 : 0; elm.style.pointerEvents = visible ? "auto" : "none"; })
+    .labelLat("lat").labelLng("lng").labelText("name").labelSize(1.15).labelDotRadius(0).labelAltitude(0.014).labelResolution(2);
+  globe.pointOfView(el.clientWidth < 600 ? {lat: 20, lng: 4, altitude: 2.6} : {lat: 22, lng: 3, altitude: 1.9}, 0);
+  const ctl = globe.controls(); ctl.autoRotate = false; ctl.enableDamping = true;
+  const ro = new ResizeObserver(() => globe.width(el.clientWidth).height(el.clientHeight)); ro.observe(el);
+  let growing = !reduceMotion && !grownOnce, lastArcs = null;
+  if (growing) setTimeout(() => { growing = false; grownOnce = true; if (lastArcs && R && R.mode === "3d") R.arcs(lastArcs[0], lastArcs[1]); }, 14000);
+  const canvas = host.querySelector("canvas");
+  if (canvas) canvas.addEventListener("webglcontextlost", () => fallBack("The 3D view stopped (graphics memory). Showing the 2D map."));
+  const move = e => { const r = el.getBoundingClientRect(); cur.textContent = fmtCoord(globe.toGlobeCoords(e.clientX - r.left, e.clientY - r.top)); };
+  el.addEventListener("pointermove", move);
+  return {
+    mode: "3d",
+    arcs(arcs, sparse) {
+      lastArcs = [arcs, sparse];
+      globe.arcsTransitionDuration(0).arcsData(arcs).arcColor(d => [rgba(d.color, 0.18), rgba(d.color, 0.95)]).arcStroke("stroke");
+      if (growing) {  // one long dash slides in from the European end: the line grows to Africa in 14 s
+        globe.arcDashLength(1).arcDashGap(1).arcDashInitialGap(1).arcDashAnimateTime(14000);
+      } else {
+        globe.arcDashLength(sparse ? 0.008 : 0.014).arcDashGap(sparse ? 0.03 : 0.02).arcDashInitialGap(d => d.seed)
+          .arcDashAnimateTime(reduceMotion ? 0 : (sparse ? 26000 : 14000));
+        globe.arcDashLength(sparse ? 0.14 : 0.22).arcDashGap(sparse ? 0.2 : 0.12).arcDashAnimateTime(reduceMotion ? 0 : (sparse ? 70000 : 45000));  // calmer: long slow strands
+      }
+    },
+    pins(origins, dests) {
+      globe.htmlElementsData(origins.concat(dests));
+      globe.ringsData(origins.map(o => ({lat:o.lat, lng:o.lng, color:o.color, r:2.6, period:1800 + (o.seed || 0) * 900}))
+        .concat(dests.map(d => ({lat:d.lat, lng:d.lng, color:d.color, r:1.4, period:3200}))));
+    },
+    labels(list) { globe.labelsData(list.map(l => ({...l, name: plain(l.name), lat: l.lat + 1.6}))); },
+    paint() {
+      const mat = globe.globeMaterial(); mat.color.set(css("--ocean"));
+      if (mat.emissive) { mat.emissive.set("#031820"); mat.emissiveIntensity = 0.3; }
+      globe.atmosphereColor(css("--accent"));
+      globe.polygonCapColor(f => WAEMU_NUM[f.id] ? css(fzVar(WAEMU_NUM[f.id], "fill")) : EU_NUM.has(f.id) ? css("--land-eu") : css("--land"))
+        .polygonStrokeColor(f => WAEMU_NUM[f.id] ? css(fzVar(WAEMU_NUM[f.id], "line")) : css("--border"));
+      globe.labelColor(() => "#ffe2b0");
+    },
+    focusOn(lat, lng) { globe.pointOfView({lat, lng, altitude: 0.9}, reduceMotion ? 0 : 1200); },
+    // returns true if the globe really drew something in the middle of the screen
+    selfTest() {
+      try {
+        const r = globe.renderer(); r.render(globe.scene(), globe.camera());
+        const gl = r.getContext(); const px = new Uint8Array(4);
+        gl.readPixels(Math.floor(gl.drawingBufferWidth / 2), Math.floor(gl.drawingBufferHeight / 2), 1, 1, gl.RGBA, gl.UNSIGNED_BYTE, px);
+        return px[3] > 0 || px[0] + px[1] + px[2] > 0;
+      } catch (e) { return false; }
+    },
+    destroy() {
+      ro.disconnect(); el.removeEventListener("pointermove", move);
+      try { globe.pauseAnimation(); const r = globe.renderer(); r.dispose(); r.forceContextLoss && r.forceContextLoss(); } catch (e) {}
+      host.remove();
+    }
+  };
+}
+
+function makeFlat() {
+  const NS = "http://www.w3.org/2000/svg";
+  const K = 10, LAT_STRETCH = 1.25;                     // simple projection, stretched vertically to limit distortion
+  const P = (lng, lat) => [lng * K, -lat * K * LAT_STRETCH];
+  const inv = (x, y) => ({lng: x / K, lat: -y / (K * LAT_STRETCH)});
+  const svg = document.createElementNS(NS, "svg"); svg.setAttribute("class", "flatmap"); svg.setAttribute("role", "img");
+  svg.setAttribute("aria-label", "Flat map of Europe and West Africa"); el.append(svg);
+  const pinLayer = document.createElement("div"); pinLayer.className = "pinlayer"; el.append(pinLayer);
+  let vb = {x: P(-40, 0)[0], y: P(0, 68)[1], w: (48 + 40) * K, h: (68 + 16) * K * LAT_STRETCH};
+  const home = {...vb};
+  function fit() {
+    const ar = el.clientWidth / Math.max(1, el.clientHeight), cx = vb.x + vb.w / 2, cy = vb.y + vb.h / 2;
+    if (vb.w / vb.h > ar) vb.h = vb.w / ar; else vb.w = vb.h * ar;
+    vb.x = cx - vb.w / 2; vb.y = cy - vb.h / 2;
+    svg.setAttribute("viewBox", `${vb.x} ${vb.y} ${vb.w} ${vb.h}`); placePins();
+  }
+  const ring = r => r.map(([lng, lat], i) => (i ? "L" : "M") + P(lng, lat).map(v => v.toFixed(1)).join(",")).join("") + "Z";
+  const gLand = document.createElementNS(NS, "g"), gLabels = document.createElementNS(NS, "g"), gArcs = document.createElementNS(NS, "g");
+  svg.append(gLand, gArcs, gLabels);
+  for (const f of features) {
+    const g = f.geometry; if (!g) continue;
+    const polys = g.type === "Polygon" ? [g.coordinates] : g.coordinates;
+    const path = document.createElementNS(NS, "path");
+    path.setAttribute("d", polys.map(p => p.map(ring).join("")).join(""));
+    path.setAttribute("class", WAEMU_NUM[f.id] ? "land " + unionOf(WAEMU_NUM[f.id]).toLowerCase() : EU_NUM.has(f.id) ? "land eu" : "land");
+    const t = document.createElementNS(NS, "title"); t.textContent = WAEMU_NUM[f.id] ? ccName(WAEMU_NUM[f.id]) : f.properties.name; path.append(t);
+    if (WAEMU_NUM[f.id]) path.addEventListener("click", () => { state.focus = {cc: WAEMU_NUM[f.id]}; update(); });
+    gLand.append(path);
+  }
+  let pins = [];
+  function placePins() {
+    const r = el.getBoundingClientRect(), s = r.width / vb.w;
+    for (const {d, node} of pins) {
+      const [x, y] = P(d.lng, d.lat);
+      node.style.transform = `translate(${(x - vb.x) * s}px, ${(y - vb.y) * s}px)`;
+    }
+  }
+  // pan and zoom
+  let drag = null;
+  svg.addEventListener("pointerdown", e => { drag = {x: e.clientX, y: e.clientY, vx: vb.x, vy: vb.y}; svg.setPointerCapture(e.pointerId); });
+  svg.addEventListener("pointerup", () => (drag = null));
+  const move = e => {
+    const r = el.getBoundingClientRect(), s = vb.w / r.width;
+    if (drag) { vb.x = drag.vx - (e.clientX - drag.x) * s; vb.y = drag.vy - (e.clientY - drag.y) * s; fit(); }
+    cur.textContent = fmtCoord(inv(vb.x + (e.clientX - r.left) * s, vb.y + (e.clientY - r.top) * s));
+  };
+  svg.addEventListener("pointermove", move);
+  svg.addEventListener("wheel", e => {
+    e.preventDefault();
+    const r = el.getBoundingClientRect(), f = e.deltaY > 0 ? 1.15 : 1 / 1.15;
+    const mx = vb.x + (e.clientX - r.left) / r.width * vb.w, my = vb.y + (e.clientY - r.top) / r.height * vb.h;
+    const w = Math.min(home.w * 2, Math.max(home.w / 12, vb.w * f)), k = w / vb.w;
+    vb = {x: mx - (mx - vb.x) * k, y: my - (my - vb.y) * k, w, h: vb.h * k}; fit();
+  }, {passive: false});
+  const ro = new ResizeObserver(fit); ro.observe(el);
+  if (!grownOnce && !reduceMotion) setTimeout(() => { grownOnce = true; gArcs.querySelectorAll("[mask]").forEach(n => n.removeAttribute("mask")); gArcs.querySelectorAll("mask").forEach(n => n.remove()); }, 14200);
+  return {
+    mode: "2d",
+    arcs(arcs, sparse) {
+      gArcs.innerHTML = "";
+      for (const d of arcs) {
+        const [x1, y1] = P(d.sLng, d.sLat), [x2, y2] = P(d.eLng, d.eLat);
+        const mx = (x1 + x2) / 2, my = (y1 + y2) / 2, dx = x2 - x1, dy = y2 - y1, len = Math.hypot(dx, dy);
+        const bend = 0.18 + d.seed * 0.12, cx = mx - dy / len * len * bend, cy = my + dx / len * len * bend;
+        const p = document.createElementNS(NS, "path");
+        p.setAttribute("d", `M${x1},${y1} Q${cx},${cy} ${x2},${y2}`);
+        p.setAttribute("class", "arc" + (sparse ? " sparse" : ""));
+        p.style.stroke = d.color; p.style.strokeWidth = (1 + d.stroke * 4).toFixed(2) + "px";
+        p.style.animationDelay = `-${(d.seed * 20).toFixed(1)}s`;
+        const t = document.createElementNS(NS, "title");
+        t.textContent = d.part ? `${d.label} in ${ccName(d.cc)}: ${d.n} programme${d.n > 1 ? "s" : ""}`
+          : `${d.label} to ${ccName(d.cc)}: ${d.n} deal${d.n > 1 ? "s" : ""}${d.sum ? ", " + fmt(d.sum) : ""}`;
+        p.append(t); p.addEventListener("click", () => arcClick(d));
+        if (!grownOnce && !reduceMotion) {  // reveal the dotted line from Europe to Africa over 14 s
+          const id = "rv" + Math.random().toString(36).slice(2, 8);
+          const m = document.createElementNS(NS, "mask"); m.setAttribute("id", id); m.setAttribute("maskUnits", "userSpaceOnUse");
+          m.setAttribute("x", "-5000"); m.setAttribute("y", "-5000"); m.setAttribute("width", "10000"); m.setAttribute("height", "10000");
+          const mp = document.createElementNS(NS, "path"); mp.setAttribute("d", p.getAttribute("d")); mp.setAttribute("class", "reveal");
+          mp.setAttribute("pathLength", "1"); m.append(mp); gArcs.append(m); p.setAttribute("mask", `url(#${id})`);
+        }
+        gArcs.append(p);
+      }
+    },
+    pins(origins, dests) {
+      pinLayer.innerHTML = ""; pins = [];
+      for (const d of origins.concat(dests)) { const node = pinElement(d); node.classList.add("flat"); pinLayer.append(node); pins.push({d, node}); }
+      placePins();
+    },
+    labels(list) {
+      gLabels.innerHTML = "";
+      for (const l of list) {
+        const [x, y] = P(l.lng, l.lat); const t = document.createElementNS(NS, "text");
+        t.setAttribute("x", x); t.setAttribute("y", y - 14); t.setAttribute("class", "cname"); t.textContent = l.name; gLabels.append(t);
+      }
+    },
+    paint() {},
+    focusOn(lat, lng) { const [x, y] = P(lng, lat); vb = {x: x - home.w / 6, y: y - home.h / 6, w: home.w / 3, h: home.h / 3}; fit(); },
+    selfTest() { return true; },
+    destroy() { ro.disconnect(); svg.remove(); pinLayer.remove(); }
+  };
+}
+
+const modeBtn = document.getElementById("modebtn"), notice = document.getElementById("mapnotice");
+let R = null, grownOnce = false;
+function savedMode() { try { return localStorage.getItem("waemu-map-mode"); } catch (e) { return null; } }
+function saveMode(m) { try { localStorage.setItem("waemu-map-mode", m); } catch (e) {} }
+function start(mode, why) {
+  if (R) R.destroy();
+  try { R = mode === "3d" ? makeGlobe() : makeFlat(); }
+  catch (e) { R = makeFlat(); why = why || "Your browser cannot draw the 3D globe, so the 2D map is shown."; }
+  modeBtn.textContent = R.mode === "3d" ? "Switch to 2D map" : "Switch to 3D globe";
+  notice.textContent = why || ""; notice.hidden = !why;
+  R.paint(); update(false);
+  if (R.mode === "3d") setTimeout(() => { if (R && R.mode === "3d" && !R.selfTest()) fallBack("The 3D globe did not display on this device, so the 2D map is shown."); }, 2500);
+}
+function fallBack(msg) { start("2d", msg); }
+modeBtn.onclick = () => { const next = R && R.mode === "3d" ? "2d" : "3d"; saveMode(next); start(next); };
+
+function arcTip(d) {
+  return d.part
+    ? `<div class="tip"><b>${esc(d.label)}</b> in ${esc(ccName(d.cc))}<br>${d.n} programme${d.n>1?"s":""}</div>`
+    : `<div class="tip"><b>${esc(d.label)}</b> to ${esc(ccName(d.cc))}<br>${d.n} deal${d.n>1?"s":""}${d.sum ? ", " + fmt(d.sum) : ""}</div>`;
+}
+function arcClick(d) { state.focus = d.part ? {part:d.part, cc:d.cc} : {inst:d.inst, cc:d.cc}; update(); }
+function styleArcs(arcs, sparse) { R.arcs(arcs, sparse); }
+function setPins(origins) {
+  const dests = Object.entries(CAPITALS).filter(([cc]) => state.cc.has(cc)).map(([cc,[city,lat,lng]]) => ({
+    lat, lng, dest:true, regional: cc === "XW" || cc === "XC", color: css(fzVar(cc, "line")), text: "",
+    title: cc === "XW" || cc === "XC" ? ccName(cc) : `${city}, ${ccName(cc)}`,
+    onclick: () => { state.focus = {cc}; update(); }}));
+  R.pins(origins, dests);
+  const MAPNAME = {CF: "Central African Rep.", CG: "Rep. of Congo", GQ: "Eq. Guinea", XW: "WAEMU-wide", XC: "CEMAC-wide"};  // shorter names on the map only
+  const LABELPOS = {GQ: [1.0, 6.4], GA: [-2.6, 11.0], CG: [1.2, 16.6], XW: [15.2, -3.6], XC: [0.6, 17.4]};  // keep small neighbours' labels apart
+  R.labels(Object.entries(DATA.countries).filter(([cc]) => state.cc.has(cc) && cc !== "XW" && cc !== "XC").map(([cc,c]) => ({name: MAPNAME[cc] || c.name, lat: (LABELPOS[cc] || [c.lat])[0], lng: (LABELPOS[cc] || [0, c.lon])[1]})));
+}
+
+// ---------- investments view
+function passInv(inv) {
+  const ins = INST[inv.institution_id];
+  if (!state.types.has(ins.type)) return false;
+  if (state.ms && ins.member_state !== state.ms) return false;
+  if (state.inst && inv.institution_id !== state.inst) return false;
+  if (state.ins && inv.instrument !== state.ins) return false;
+  if (state.yr && !(inv.year && +inv.year >= +state.yr)) return false;
+  if (state.q && !norm(inv.title + " " + inv.client + " " + (SHORT[inv.institution_id] || "") + " " + ins.name).includes(state.q)) return false;
+  return true;
+}
+function filtered() {
+  const rows = [];
+  for (const a of DATA.allocations) {
+    if (!state.cc.has(a.country)) continue;
+    const inv = INV[a.investment_id];
+    if (!passInv(inv)) continue;
+    if (state.focus && ((state.focus.inst && inv.institution_id !== state.focus.inst) || (state.focus.cc && a.country !== state.focus.cc))) continue;
+    rows.push([a, inv]);
+  }
+  return rows;
+}
+function countFilters() {
+  let n = 0;
+  if (state.view === "prog") { n += KINDS.length - state.kinds.size; if (state.part) n++; }
+  else { const def = defaultTypes(); n += TYPES.map(t => t[0]).filter(k => def.has(k) !== state.types.has(k)).length; ["ms","inst","ins","yr"].forEach(k => state[k] && n++); if (state.view === "ana" && !state.est) n++; }
+  n += Object.keys(DATA.countries).length - state.cc.size;
+  document.getElementById("fcount").textContent = n ? `(${n} active)` : "";
+}
+function update(resetList = true) {
+  if (resetList) state.shown = 40;
+  countFilters();
+  if (state.view === "prog") return updateProgrammes();
+  const rows = filtered();
+  const agg = new Map();
+  for (const [a, inv] of rows) {
+    const k = inv.institution_id + "|" + a.country;
+    const g = agg.get(k) || {inst:inv.institution_id, cc:a.country, n:0, sum:0};
+    g.n++; g.sum += a.amount_attributed_eur || 0; agg.set(k, g);
+  }
+  const arcs = [...agg.values()].map(g => {
+    const ins = INST[g.inst], [, lat, lng] = CAPITALS[g.cc];
+    return {...g, label: SHORT[g.inst] || ins.name, sLat:+ins.hq_lat, sLng:+ins.hq_lon, eLat:lat, eLng:lng, seed: seedOf(g.inst + g.cc),
+      color: css(typeVar[ins.type]), stroke: Math.min(0.55, Math.max(0.14, (Math.log10(Math.max(g.sum, 1e5)) - 5) * 0.12))};
+  });
+  styleArcs(arcs, false);
+  const ids = [...new Set(arcs.map(a => a.inst))];
+  setPins(ids.map(id => { const i = INST[id]; return {lat:+i.hq_lat, lng:+i.hq_lon, color: "#ffffff", seed: seedOf(id),
+    text: "", title: `${i.name}, ${i.hq_city}`, onclick: () => { state.focus = {inst:id}; update(); }}; }));
+  if (state.view === "ana") renderAnalysis(rows); else if (state.view === "src") renderSources(); else if (state.view === "abt") renderAbout(); else renderDeals(rows);
+}
+// [instrument: kind of capital] shown next to every deal
+const CAPITAL = {"Loan": "Loan: debt capital, repayable", "Equity": "Equity: ownership capital", "Guarantee": "Guarantee: contingent cover, not disbursed capital",
+  "Grant": "Grant: non-repayable funds", "Export finance": "Export finance: export credit (debt)", "Debt relief": "Debt relief: cancelled debt",
+  "Unknown": "Instrument not stated by the source"};
+function capLabel(inv) {
+  const base = CAPITAL[inv.instrument] || inv.instrument;
+  if (inv.instrument_detail && inv.instrument === "Grant") return `Grant: ${inv.instrument_detail.toLowerCase()}, non-repayable`;
+  if (inv.instrument_detail && /,/.test(inv.instrument_detail)) return `${base}; tools: ${inv.instrument_detail.toLowerCase().replace(/\s*,\s*/g, " + ")}`;
+  return base;
+}
+function renderDeals(rows) {
+  const total = rows.reduce((s,[a]) => s + (a.amount_attributed_eur || 0), 0);
+  const deals = new Set(rows.map(([,inv]) => inv.investment_id));
+  const instN = new Set(rows.map(([,inv]) => inv.institution_id));
+  document.getElementById("s-total").textContent = "Total: " + deals.size.toLocaleString("en") + " deal" + (deals.size === 1 ? "" : "s");
+  let scope = "";
+  if (state.q) scope += ` Matching "${document.getElementById("q").value.trim()}".`;
+  if (state.focus) scope += " Showing " + [state.focus.inst ? (SHORT[state.focus.inst] || INST[state.focus.inst].name) : "", state.focus.cc ? "in " + ccName(state.focus.cc) : ""].filter(Boolean).join(" ") + ".";
+  const unk = rows.filter(([a]) => a.amount_attributed_eur == null).length;
+  const hidden = [...NON_INVESTMENT].some(k => !state.types.has(k));
+  document.getElementById("s-text").textContent = `${fmt(total)} from ${instN.size} institution${instN.size === 1 ? "" : "s"} in this selection.` + scope +
+    (hidden ? " EU humanitarian aid and foreign-policy grants are switched off by default (turn them on under Filters, Institution type)." : "") +
+    (unk ? ` ${unk.toLocaleString("en")} allocations have no disclosed or attributable amount.` : "");
+  const byDeal = new Map();
+  for (const [a, inv] of rows) {
+    const d = byDeal.get(inv.investment_id) || {inv, ccs:[], sum:0, est:false, reg:false, deleg:false};
+    if (a.attribution_method === "eu_delegated") d.deleg = true;
+    d.ccs.push(a.country); d.sum += a.amount_attributed_eur || 0;
+    if (a.attribution_method === "equal_split_estimate") d.est = true;
+    if (a.attribution_method === "regional_unallocated") d.reg = true;
+    byDeal.set(inv.investment_id, d);
+  }
+  const list = [...byDeal.values()].sort((x,y) => (y.sum || y.inv.amount_eur || 0) - (x.sum || x.inv.amount_eur || 0));
+  const box = document.getElementById("list");
+  if (!list.length) { box.innerHTML = `<p class="deal">No deals match these filters${state.q ? " and search" : ""}. Try another search term, widen the year range or turn an institution type back on.</p>`; return; }
+  box.innerHTML = list.slice(0, state.shown).map(({inv, ccs, sum, est, reg, deleg}) => {
+    const ins = INST[inv.institution_id];
+    const who = SHORT[ins.institution_id] || ins.name;
+    const amount = inv.status === "Cancelled" ? "Cancelled, not counted"
+      : deleg ? (inv.amount_eur ? fmt(inv.amount_eur) + " of EU money (counted under the European Commission)" : "EU money (counted under the European Commission)")
+      : sum ? fmt(sum) : inv.amount_eur ? fmt(inv.amount_eur) + " total" : "Amount not disclosed";
+    const MSADJ = {FR:"French",DE:"German",BE:"Belgian",LU:"Luxembourg",ES:"Spanish",IT:"Italian",PT:"Portuguese",AT:"Austrian",NL:"Dutch"};
+    const fromIATI = /d-portal/.test(inv.source_url || "");
+    let partyLine = "";
+    if (inv.client && inv.client !== inv.title) {
+      const party = inv.client.replace(/^Lead financier:\s*/, "");
+      if (inv.impl_agency && inv.impl_ms && inv.impl_ms !== "EU")
+        partyLine = `Implemented by: ${esc(party)} (EU funds entrusted to a ${esc(MSADJ[inv.impl_ms] || inv.impl_ms)} agency)`;
+      else if (inv.impl_agency === "EIB") partyLine = `Implemented by: ${esc(party)} (EU funds entrusted to the EIB)`;
+      else if (/^Lead financier:/.test(inv.client)) partyLine = `Lead financier: ${esc(party)}`;
+      else if (fromIATI || ["eu-eutf"].includes(inv.institution_id)) partyLine = `Implemented by: ${esc(party)}`;
+      else partyLine = `Client: ${esc(party)}${inv.client_domicile ? ", " + esc(inv.client_domicile) : ""}`;
+    }
+    return `<article class="deal">
+      <h3>${esc(inv.title)} <span class="cap">[${esc(capLabel(inv))}]</span></h3>
+      <div class="meta">
+        <span class="who"><span class="sw" style="background:var(${typeVar[ins.type]});color:var(${typeVar[ins.type]})"></span>${esc(SHORT[ins.institution_id] || ins.name)}</span>
+        <span>${ccs.map(c => esc(ccName(c))).join(", ")}</span>
+        ${inv.year ? `<span>${esc(inv.year)}</span>` : ""}
+        <span>${esc(inv.instrument)}</span>
+        <span class="amt">${amount}</span>
+        ${est ? `<span class="flag" title="Multi-country deal split equally across listed countries">estimated share</span>` : ""}
+        ${reg ? `<span class="flag" title="Regional deal, amount not allocated to WAEMU countries">regional</span>` : ""}
+        ${deleg ? `<span class="flag deleg">EU funds implemented by ${esc(who)}, counted under the European Commission</span>` : ""}
+      </div>
+      ${inv.tags ? `<div class="note"><span class="flag">${esc(inv.tags)}</span></div>` : ""}
+      ${partyLine ? `<div class="note">${partyLine}</div>` : ""}
+      <a href="${esc(inv.source_url)}" target="_blank" rel="noopener">View source record</a>
+    </article>`;
+  }).join("") + (list.length > state.shown ? `<button class="more" id="more">Show ${Math.min(40, list.length - state.shown)} more of ${list.length - state.shown}</button>` : "");
+  const m = document.getElementById("more");
+  if (m) m.onclick = () => { state.shown += 40; renderDeals(filtered()); };
+}
+
+// ---------- about view: what the tracker covers, and every actor by category in alphabetical order
+function renderAbout() {
+  document.getElementById("s-total").textContent = "About";
+  document.getElementById("s-text").textContent = "What this tracker covers, and every actor in it.";
+  const byInst = {};
+  for (const a of DATA.allocations) { const id = a.investment_id.split(":")[0]; byInst[id] = (byInst[id] || 0) + (a.amount_attributed_eur || 0); }
+  const nDeals = {}; DATA.investments.forEach(i => nDeals[i.institution_id] = (nDeals[i.institution_id] || 0) + 1);
+  const abc = (a, b) => a.name.localeCompare(b.name, "fr", {sensitivity: "base"});
+  const insts = DATA.institutions.map(i => ({name: i.name, ms: i.member_state, type: i.type, cov: i.coverage || "", tr: i.transparency || "", v: byInst[i.institution_id] || 0, n: nDeals[i.institution_id] || 0}));
+  const amount = x => x.note ? `<span class="meta">${esc(x.note)}</span>` : x.v ? `<span class="amt">${fmt(x.v)}</span>` : x.n ? `<span class="meta">deals recorded, amounts not published</span>` : "";
+  const msName = c => MS[c] || c;
+  const withDeals = x => x.n > 0;
+  // member states and the EU: totals of their institutions
+  const ms = {};
+  // same rule as the network: EU institutions, EU-financed World Bank trust funds and the EU-held 54.4% of the EBRD; humanitarian and foreign-policy grants excluded
+  insts.filter(i => !["Non-EU", "Humanitarian aid", "Foreign policy instrument"].includes(i.type) && (i.n || /programme|curated|manual/.test(i.cov))).forEach(i => {
+    let k = i.ms, share = 1; if (!k || k === "NONEU") return;
+    if (i.type === "World Bank trust fund") k = "EU";
+    if (i.type === "Multilateral") { k = "EU"; share = 0.544; }
+    ms[k] = ms[k] || {name: k === "EU" ? "European Union" : msName(k), v: 0, n: 0}; ms[k].v += i.v * share; ms[k].n += i.n; });
+  // implementing agencies of EU funds
+  const ag = {};
+  DATA.investments.forEach(inv => { if (!inv.impl_agency || !inv.impl_ms || inv.impl_ms === "EU") return;
+    const k = inv.impl_agency; ag[k] = ag[k] || {name: k, ms: inv.impl_ms, v: 0, n: 0}; ag[k].n++; });
+  const invById = Object.fromEntries(DATA.investments.map(i => [i.investment_id, i]));
+  Object.values(ms).forEach(m => { if (!m.n) m.note = "programmes only, no individual deals published"; });
+  Object.values(ag).forEach(a => { if (!ms[a.ms]) ms[a.ms] = {name: msName(a.ms), v: 0, n: 0, note: "linked through its implementing agency only (it implements EU money)"}; });
+  for (const a of DATA.allocations) { const inv = invById[a.investment_id]; if (inv && ag[inv.impl_agency] && inv.impl_ms !== "EU") ag[inv.impl_agency].v += a.amount_attributed_eur || 0; }
+  // recipient countries
+  const ct = {}; for (const a of DATA.allocations) { const t = (INST[a.investment_id.split(":")[0]] || {}).type; if (t === "Humanitarian aid" || t === "Foreign policy instrument") continue; ct[a.country] = (ct[a.country] || 0) + (a.amount_attributed_eur || 0); }
+  const list = (items, extra) => `<ul>${items.slice().sort(abc).map(x => `<li><b>${esc(x.name)}</b>${extra ? extra(x) : ""} ${amount(x)}</li>`).join("")}</ul>`;
+  const msTag = x => (x.ms ? ` <span class="meta">${esc(msName(x.ms))}</span>` : "") + (x.tr ? ` <span class="meta" title="Publish What You Fund, DFI Transparency Index 2025">· transparency ${esc(x.tr)}</span>` : "");
+  const T = t => insts.filter(i => i.type === t && withDeals(i));
   const cats = [
-    ["Member states and the European Union", "Owners of the institutions below; amounts are the total of their institutions (for the EBRD, the EU-held 54.4%).", N.filter(n => n.k === "memberstate")],
-    ["EU institutions", "", N.filter(n => n.k === "institution" && n.t === "EU institution")],
-    ["Development banks", "", N.filter(n => n.k === "institution" && n.t === "Bilateral development bank")],
-    ["Development finance institutions (DFIs)", "", N.filter(n => n.k === "institution" && n.t === "DFI")],
-    ["Promotional banks", "", N.filter(n => n.k === "institution" && n.t === "NPB")],
-    ["Export credit agencies", "", N.filter(n => n.k === "institution" && n.t === "ECA")],
-    ["Multilateral bank with an EU majority", "", N.filter(n => n.k === "institution" && n.t === "Multilateral")],
-    ["World Bank trust funds financed by European donors", "", N.filter(n => n.k === "institution" && n.t === "World Bank trust fund")],
-    ["Implementing agencies (EU funds)", "Member-state agencies entrusted with EU money; amounts are EU funds they implement, counted under the EU.", N.filter(n => n.k === "agency")],
-    ["Contractors (European firms)", "Firms of EU nationality that won contracts under AFD projects co-financed by the EU; amounts are contract values, not added to any total.", N.filter(n => n.k === "contractor")],
-    ["Recipient countries", "", N.filter(n => n.k === "country")]];
-  return `<h2 id="actors">All actors</h2><p>Every actor in this network, by category and in alphabetical order.</p>` + cats.filter(c => c[2].length).map(([title, note, list]) =>
-    `<h3>${esc(title)} (${list.length})</h3>${note ? `<p class="hint">${esc(note)}</p>` : ""}<ul class="actors">` +
-    list.slice().sort(abc).map(n => `<li><b>${esc(n.l)}</b>${n.ms && n.k !== "memberstate" ? ` <span class="meta">${esc(MSN[n.ms] || n.ms)}</span>` : ""}${n.v ? ` <span class="amt">${fmt(n.v)}</span>` : ` <span class="meta">${esc(noAmount(n))}</span>`}</li>`).join("") + `</ul>`).join("");
+    ["Member states and the European Union", "Totals of their institutions' Franc Zone investment.", Object.values(ms), null],
+    ["EU institutions", "", T("EU institution"), msTag],
+    ["Development banks", "", T("Bilateral development bank"), msTag],
+    ["Development finance institutions (DFIs)", "", T("DFI"), msTag],
+    ["Promotional banks", "", T("NPB"), msTag],
+    ["Export credit agencies", "", T("ECA"), msTag],
+    ["Multilateral bank with an EU majority", "The EU, the EIB and the 27 member states hold 54.4% of the EBRD's capital.", T("Multilateral"), null],
+    ["World Bank trust funds financed by European donors", "", T("World Bank trust fund"), null],
+    ["Other EU public channels (not in the investment total)", "EU humanitarian aid and foreign-policy instruments.", [...T("Humanitarian aid"), ...T("Foreign policy instrument")], null],
+    ["Implementing agencies (EU funds)", "Member-state agencies entrusted with EU money; amounts are EU funds they implement, counted under the EU.", Object.values(ag), msTag],
+    ["Contractors (European firms)", "Firms of EU nationality that won contracts under AFD projects co-financed by the EU (AFD open data); amounts are contract values, not added to any total.",
+      (DATA.contractors || []).map(c => ({name: c.f, ms: c.ms, v: c.v, n: c.n, c: c.c})), x => `${msTag(x)} <span class="meta">${x.c.map(c => esc((DATA.countries[c] || {}).name || c)).join(", ")}</span>`],
+    ["Recipient countries", "", Object.entries(ct).map(([k, v]) => ({name: (DATA.countries[k] || {}).name || k, v, n: 1})), null],
+    ["Institutions checked, no Franc Zone deals found in public sources", "Listed so their absence is not mistaken for an omission.", insts.filter(i => !i.n && /^checked/.test(i.cov)), msTag],
+    ["Institutions not yet checked", "Known to be active in Africa; their Franc Zone activity has not been researched yet.", insts.filter(i => !i.n && /not yet/.test(i.cov)), msTag],
+    ["Non-EU comparison (Analysis only)", "Never included in European totals.", insts.filter(i => i.type === "Non-EU"), null]];
+  document.getElementById("list").innerHTML = `<div class="abt">
+    <p>The EU-CFA Public finance tracker maps European public investment in the 14 CFA franc countries of the WAEMU and CEMAC since the 1999 XOF/XAF–euro peg: European development banks and DFIs, promotional banks, export credit agencies, EU institutions and EU-majority or EU-financed multilateral channels, with the Team Europe and national programmes they run. Every deal links to its source record; the Sources tab lists every source, and "About the data" below explains the methods. Africa-wide programmes that name no country, such as Denmark's IFU Africa Facility (DKK 350m, 2025–2030), are not shown in the Programmes view.</p>
+    <h2 style="margin:14px 0 2px;font-size:16px">All actors</h2><p>By category, in alphabetical order. "Transparency" is the institution's score in Publish What You Fund's DFI Transparency Index 2025 (out of 100). It helps explain gaps: the less an institution discloses, the less this tracker can record.</p>` +
+    cats.filter(c => c[2].length).map(([t, note, items, extra]) => `<h3>${esc(t)} (${items.length})</h3>${note ? `<p>${esc(note)}</p>` : ""}${list(items, extra)}`).join("") + `</div>`;
 }
 
-// ---------- ABOUT
-$("#about").innerHTML = `<h2>About this tracker</h2>
-  <p>The EU-CFA Network tracker shows how European public financial institutions connect, overlap and respond to events in the 14 countries of the CFA franc zone: the eight WAEMU countries in West Africa and the six CEMAC countries in Central Africa (the Comoros are not covered). It is a companion to the EU-CFA Public finance tracker and reads that tracker's data, so both always show the same deals.</p>
-  <h2>Scope</h2><ul><li>Included: European development banks and DFIs, national promotional banks, export credit agencies, EU institutions (the EIB, the European Commission, the EU Trust Fund for Africa, EU blending grants, the EU-Africa Infrastructure Trust Fund, ElectriFI and AgriFI), and World Bank-managed trust funds financed only by European donors.</li>
-  <li>Not included: the EBRD, EU humanitarian aid and foreign-policy instruments, and non-European financiers.</li></ul>
-  <h2>Method</h2><ul><li>Network: links are weighted by euros attributed to Franc Zone countries since 1999. EU money implemented by a member-state agency (AFD, GIZ, Expertise France, Enabel and others) is linked from the EU institution to that agency and counted under the EU.</li>
-  <li>Overlap %: for two institutions, the share of the country–sector combinations where at least one of them is active in which both are (0% to 100%; deals with unpublished amounts count as activity). Co-financed projects: the number of projects that a source states both fund (see below).</li>
-  <li>Co-financed projects: counted only when a source states that two or more European public financial institutions fund the same project: (1) the publisher's own IATI record, or its parent project record, names another European institution as a funding organisation alongside its own money (an institution named only as implementer is delegated money, not a co-funder); (2) the Commission's list of approved blending operations, which names the lead finance institution of each EU blending grant; (3) an EBRD project page stating the project is co-financed with, or financed alongside, a named institution; (4) a row checked by hand in data/cofinancing_verified.csv, with its source and quote. Similar titles, shared place names and shared sectors are never used.</li>
-  <li>Events: hand-checked, each with its source; the build tests every source link and lists any that fail under Events.</li></ul>
-  <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + transparencySection() + actorDirectory();
+// ---------- sources view
+function renderSources() {
+  const S = DATA.sources || [], LC = DATA.link_checks || {checked: 0, ok: 0, problems: []};
+  document.getElementById("s-total").textContent = "Sources";
+  document.getElementById("s-text").textContent = `${S.filter(s => s.role !== "Recommended next").length} sources in this build, data of ${DATA.generated}. Every deal links to the record it came from ("View source record").`;
+  const roles = ["Figures", "Regional layer", "Programmes", "Non-EU comparison", "Reference", "Map and software", "Recommended next"];
+  const ROLE_NOTE = {"Figures": "Sources of the deals and amounts in every total.", "Regional layer": "Wider regional programmes, kept out of Franc Zone totals.",
+    "Programmes": "Frameworks shown in the Programmes view; amounts never added up.", "Non-EU comparison": "Used only in Analysis, never in European totals.",
+    "Reference": "Conversion and classification.", "Map and software": "Shapes and code that draw the map.",
+    "Recommended next": "Checked and relevant, not yet used in any figure."};
+  let h = `<div class="ana" style="padding-top:6px">`;
+  for (const r of roles) {
+    const rows = S.filter(s => s.role === r); if (!rows.length) continue;
+    h += `<div class="srcgrp" style="padding:0 18px">${esc(r)}: ${esc(ROLE_NOTE[r])}</div>` + rows.map(s => `<div class="srcrow"><b>${esc(s.name)}</b> <span class="meta">${esc(s.provider)} · ${esc(s.method)}${s.records ? ` · <span class="amt">${s.records.toLocaleString("en")} deals</span>` : ""}</span>
+      <span class="meta">${esc(s.provides)}</span><span class="meta">Licence: ${esc(s.licence)}${s.url ? ` · <a href="${esc(s.url)}" target="_blank" rel="noopener">${esc(s.url.replace(/^https?:\/\//, "").slice(0, 60))}</a>` : ""}${s.status && s.status !== "200" ? ` · link check: ${esc(s.status)}` : ""}</span></div>`).join("");
+  }
+  // coverage: which source supplies each institution's deals
+  const cov = new Map();
+  for (const inv of DATA.investments) { const k = inv.institution_id; if (!cov.has(k)) cov.set(k, new Map()); const m = cov.get(k); m.set(inv.source_id || "?", (m.get(inv.source_id || "?") || 0) + 1); }
+  const name = Object.fromEntries(S.map(s => [s.id, s.name]));
+  const srcOf = id => ({"iati": "iati", "iati-regional": "iati-regional", "eutf-web": "eutf-web"})[id] || id;
+  h += `<div class="srcgrp" style="padding:0 18px">Coverage: which source supplies each institution's deals</div><table class="covtab"><tr><th>Institution</th><th>Sources (number of deals)</th></tr>` +
+    [...cov.entries()].sort((a, b) => [...b[1].values()].reduce((x, y) => x + y, 0) - [...a[1].values()].reduce((x, y) => x + y, 0))
+      .map(([k, m]) => `<tr><td>${esc(SHORT[k] || (INST[k] || {}).name || k)}</td><td>${[...m.entries()].map(([s, n]) => `${esc(name[srcOf(s)] || s)} (${n})`).join("; ")}</td></tr>`).join("") + `</table>`;
+  h += `<div class="srcgrp" style="padding:0 18px">Link check at build: ${LC.ok} of ${LC.checked} cited links answered normally</div>` +
+    (LC.problems.length ? LC.problems.map(([u, c, used]) => `<div class="srcrow"><span class="meta">${esc(c)} · <a href="${esc(u)}" target="_blank" rel="noopener">${esc(u.slice(0, 70))}</a></span><span class="meta">Used by: ${esc(used.join("; "))}</span></div>`).join("") +
+      `<p class="hint" style="padding:0 18px">Some sites refuse automated checks (403) but open normally in a browser; Capacity4dev pages need a login. Check these by hand.</p>` : "");
+  document.getElementById("list").innerHTML = h + `</div>`;
+}
 
-buildGraph();
-addEventListener("resize", () => { clearTimeout(window._rz); window._rz = setTimeout(() => { buildGraph(); if (!$("#v-ovl").hidden) drawMatrix(); }, 300); });
+// ---------- analysis view
+function valueOf(a, inv) {
+  if (!state.est && (a.attribution_method === "equal_split_estimate" || inv.amount_basis === "band estimate")) return 0;
+  return a.amount_attributed_eur || 0;
+}
+function bars(items, colorOf) {
+  const max = Math.max(1, ...items.map(x => x[1]));
+  return items.map(([k, v, label]) => `<div class="bar" title="${esc(label || k)}: ${fmt(v)}"><span class="lbl">${esc(label || k)}</span>
+    <span class="track"><i style="width:${(100 * v / max).toFixed(1)}%;background:${colorOf(k)}"></i></span><span class="val">${fmt(v)}</span></div>`).join("");
+}
+function rank(map, top) {
+  const all = [...map.entries()].filter(x => x[1] > 0).sort((a, b) => b[1] - a[1]);
+  if (top && all.length > top) { const rest = all.slice(top).reduce((s, x) => s + x[1], 0); return all.slice(0, top).concat([["Others", rest]]); }
+  return all;
+}
+function columns(items, unit) {
+  if (!items.length) return `<p class="hint">Nothing matches this combination.</p>`;
+  const max = Math.max(1, ...items.map(x => x.v)), f = unit === "count" ? (v => String(Math.round(v))) : fmt;
+  return `<div class="cols"><div class="yaxis"><span>${f(max)}</span><span>${f(max / 2)}</span><span>${unit === "count" ? "0" : "€0"}</span></div>
+    <div class="plot">${items.map(x => `<div class="col" title="${esc(x.label)}: ${f(x.v)}${x.extra ? "\n" + esc(x.extra) : ""}"><i style="height:${(100 * x.v / max).toFixed(1)}%;background:${x.color}"></i></div>`).join("")}</div>
+    <div class="xlabels">${items.map(x => `<span>${esc(x.label)}</span>`).join("")}</div></div>
+    <p class="ylabel">${unit === "count" ? "Y axis: number of programmes (most programmes publish no amount). Hover a column for details." : "Y axis: euros committed. X axis: actors. Hover a column for details."}</p>`;
+}
+const MS_PALETTE = ["#3aa6ff","#ff8c42","#2dffc8","#ffd84a","#b77dff","#ff5ba0","#7be36b","#ffb43f","#5ad1ff","#e07bff","#c3ccd1","#ff7a6b","#9be7c4","#d2b48c"];
+function stackedColumns(cols) {
+  if (!cols.length) return `<p class="hint">Nothing matches this combination.</p>`;
+  const max = Math.max(1, ...cols.map(c => c.total));
+  return `<div class="cols"><div class="yaxis"><span>${fmt(max)}</span><span>${fmt(max / 2)}</span><span>€0</span></div>
+    <div class="plot">${cols.map(c => `<div class="col" title="${esc(c.label)}: ${fmt(c.total)} from ${c.segs.length} actor${c.segs.length === 1 ? "" : "s"}\n${esc(c.segs.slice(0, 8).map(s => s.name + ": " + fmt(s.v)).join("\n"))}">
+      <b class="cnt">${c.segs.length}</b>${c.segs.map(s => `<i style="height:${(100 * s.v / max).toFixed(2)}%;background:${s.color}"></i>`).join("")}</div>`).join("")}</div>
+    <div class="xlabels sec">${cols.map(c => `<span title="${esc(c.label)}">${esc(c.label.startsWith("Other (") ? "Other / multi-sector" : c.label)}</span>`).join("")}</div></div>
+    <p class="ylabel">Y axis: euros committed. X axis: sectors. Coloured blocks are the actors investing in each sector; the number on top counts them. Hover a column for details.</p>`;
+}
+function regFiltered() {
+  return (DATA.regional || []).filter(r => {
+    const ins = INST[r.institution_id]; if (!ins) return false;
+    if (!state.types.has(ins.type)) return false;
+    if (state.ms && ins.member_state !== state.ms) return false;
+    if (state.inst && r.institution_id !== state.inst) return false;
+    if (state.ins && r.instrument !== state.ins) return false;
+    if (state.yr && !(r.year && +r.year >= +state.yr)) return false;
+    if (state.q && !norm(r.title + " " + (SHORT[r.institution_id] || "") + " " + ins.name).includes(state.q)) return false;
+    return true;
+  });
+}
+function renderAnalysis(rows) {
+  const total = rows.reduce((s, [a, inv]) => s + valueOf(a, inv), 0);
+  document.getElementById("s-total").textContent = fmt(total);
+  document.getElementById("s-text").textContent = "Analysis of the investments that match your filters." + (state.est ? "" : " Estimated amounts are excluded.");
+  const donors = new Map(), sectors = new Map(), ctry = new Map();
+  for (const [a, inv] of rows) {
+    const v = valueOf(a, inv); if (!v) continue;
+    const ins = INST[inv.institution_id];
+    const dk = state.donorBy === "inst" ? inv.institution_id : ins.member_state;
+    donors.set(dk, (donors.get(dk) || 0) + v);
+    sectors.set(inv.sector_broad, (sectors.get(inv.sector_broad) || 0) + v);
+    ctry.set(a.country, (ctry.get(a.country) || 0) + v);
+  }
+  const donorItems = rank(donors, 14).map(([k, v]) => [k, v, k === "Others" ? "Others" : state.donorBy === "inst" ? (SHORT[k] || INST[k].name) : (MS[k] || k)]);
+  const sectorList = DATA.sectors || [];
+  if (!state.ovSector) state.ovSector = sectorList[0] || "";
+  // overlap data
+  let ov = [], unit = "eur";
+  if (state.ovMode === "eu") {
+    const m = new Map();
+    for (const [a, inv] of rows) {
+      if (inv.sector_broad !== state.ovSector || (state.ovCC && a.country !== state.ovCC)) continue;
+      const v = valueOf(a, inv); if (!v) continue; m.set(inv.institution_id, (m.get(inv.institution_id) || 0) + v);
+    }
+    ov = [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({label: SHORT[k] || INST[k].name, v, color: css(typeVar[INST[k].type])}));
+  } else if (state.ovMode === "prog") {
+    unit = "count"; const m = new Map(), names = new Map();
+    for (const p of PROG) {
+      if (!p.sectors.includes(state.ovSector) || (state.ovCC && !p.countries.includes(state.ovCC))) continue;
+      for (const part of p.participants) { m.set(part, (m.get(part) || 0) + 1); names.set(part, (names.get(part) || []).concat(p.name)); }
+    }
+    ov = [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({label: partName(k), v, color: css("--k-tei"), extra: names.get(k).join("; ")}));
+  }
+  let sectorCols = [], stackLegend = "";
+  if (state.ovMode === "sector") {
+    const by = new Map(), msIndex = {};
+    for (const [a, inv] of rows) {
+      if (state.ovCC && a.country !== state.ovCC) continue;
+      const v = valueOf(a, inv); if (!v) continue;
+      const ins = INST[inv.institution_id];
+      const key = state.ovStack === "inst" ? inv.institution_id : ins.member_state;
+      const m = by.get(inv.sector_broad) || new Map(); m.set(key, (m.get(key) || 0) + v); by.set(inv.sector_broad, m);
+    }
+    const colorOf = k => {
+      if (state.ovStack === "inst") return css(typeVar[INST[k].type]);
+      if (!(k in msIndex)) msIndex[k] = Object.keys(msIndex).length;
+      return MS_PALETTE[msIndex[k] % MS_PALETTE.length];
+    };
+    sectorCols = [...by.entries()].map(([sec, m]) => {
+      const segs = [...m.entries()].filter(x => x[1] > 0).sort((x, y) => y[1] - x[1])
+        .map(([k, v]) => ({name: state.ovStack === "inst" ? (SHORT[k] || INST[k].name) : (MS[k] || k), v, color: colorOf(k)}));
+      return {label: sec, total: segs.reduce((s, x) => s + x.v, 0), segs};
+    }).sort((x, y) => y.total - x.total);
+    if (state.ovStack === "ms") stackLegend = `<div class="stacklegend">${Object.entries(msIndex).map(([k, i]) => `<span><i style="background:${MS_PALETTE[i % MS_PALETTE.length]}"></i>${esc(MS[k] || k)}</span>`).join("")}</div>`;
+    else stackLegend = `<div class="stacklegend">${TYPES.map(([, l, v]) => `<span><i style="background:var(${v})"></i>${l}</span>`).join("")}</div>`;
+  }
+  const ccOpts = `<option value="">All countries</option>` + Object.entries(DATA.countries).map(([cc, c]) => `<option value="${cc}"${state.ovCC === cc ? " selected" : ""}>${esc(c.name)}</option>`).join("");
+  const secOpts = sectorList.map(s => `<option${s === state.ovSector ? " selected" : ""}>${esc(s)}</option>`).join("");
+  if (state.ovMode === "non") {
+    const m = new Map(), isNon = new Set();
+    for (const [a, inv] of rows) {
+      if (inv.sector_broad !== state.ovSector || (state.ovCC && a.country !== state.ovCC)) continue;
+      const v = valueOf(a, inv); if (!v) continue; m.set(inv.institution_id, (m.get(inv.institution_id) || 0) + v);
+    }
+    for (const c of (DATA.comparators || [])) {
+      if (c.s !== state.ovSector || (state.ovCC && c.c !== state.ovCC) || !state.cc.has(c.c)) continue;
+      if (state.yr && !(c.y && +c.y >= +state.yr)) continue;
+      if (state.ins && c.n !== state.ins) continue;
+      m.set(c.i, (m.get(c.i) || 0) + c.v); isNon.add(c.i);
+    }
+    ov = [...m.entries()].sort((a, b) => b[1] - a[1]).map(([k, v]) => ({label: SHORT[k] || INST[k].name, v,
+      color: isNon.has(k) ? css("--t-non") : css(typeVar[INST[k].type]), extra: isNon.has(k) ? "Non-EU actor" : ""}));
+  }
+  const seg = (key, opts) => `<div class="seg">${opts.map(([v, l, dis]) => `<button type="button" data-k="${key}" data-v="${v}" aria-pressed="${state[key] === v}"${dis ? " disabled title=\"Arrives with the next data update\"" : ""}>${l}</button>`).join("")}</div>`;
+  document.getElementById("list").innerHTML = `<div class="ana">
+    <section><h3>Investment overlap</h3><p class="hint">Where several actors put money or programmes into the same sector and country. Several tall columns mean overlapping effort.${state.ovMode === "non" ? " Grey columns are non-EU actors." : ""}</p>
+      ${seg("ovMode", [["sector", "By sector"], ["eu", "EU actors"], ["prog", "Programmes by sector and goal"], ["non", "With non-EU actors"]])}
+      ${state.ovMode === "sector" ? `<div class="substack">${seg("ovStack", [["inst", "Stack by institution"], ["ms", "Stack by member state"]])}</div>` : ""}
+      <div class="ov-controls"><select id="ov-cc" aria-label="Country">${ccOpts}</select>${state.ovMode === "sector" ? "" : `<select id="ov-sec" aria-label="Sector">${secOpts}</select>`}</div>
+      ${state.ovMode === "sector" ? stackedColumns(sectorCols) + stackLegend : columns(ov, unit)}</section>
+    ${(() => {
+      const m = new Map(); let eib = 0;
+      for (const [a, inv] of rows) {
+        if (!inv.impl_agency) continue;
+        const v = valueOf(a, inv); if (!v) continue;
+        if (inv.impl_ms === "EU") { eib += v; continue; }
+        const k = inv.impl_agency + "|" + inv.impl_ms; m.set(k, (m.get(k) || 0) + v);
+      }
+      if (!m.size) return "";
+      const MSN = {FR:"France",DE:"Germany",BE:"Belgium",LU:"Luxembourg",ES:"Spain",IT:"Italy",PT:"Portugal",AT:"Austria",NL:"Netherlands"};
+      const items = rank(m).map(([k, v]) => { const [ag, ms] = k.split("|"); return [k, v, `${ag} (${MSN[ms] || ms})`]; });
+      const tot = items.reduce((s, x) => s + x[1], 0);
+      return `<section><h3>EU funds implemented by member-state agencies</h3>
+        <p class="hint">${fmt(tot)} of EU money (from the Commission, the EU Trust Fund for Africa, blending and the EU-AITF) is entrusted to member-state agencies to implement. It is counted under the EU, not under the member state.${eib ? ` A further ${fmt(eib)} is implemented by the EIB.` : ""}</p>
+        ${bars(items, k => css("--t-eu"))}</section>`;
+    })()}
+    <section><h3>Donors by capital</h3><p class="hint">Euros attributed to the Franc Zone countries in your selection, ranked.</p>
+      ${seg("donorBy", [["inst", "Institutions"], ["ms", "Member states"]])}
+      ${bars(donorItems, k => k === "Others" ? css("--dim") : state.donorBy === "inst" ? css(typeVar[INST[k].type]) : css("--accent"))}</section>
+    <section><h3>Sectors by investment</h3><p class="hint">Ten sectors aligned with the EU's Global Gateway priorities.</p>
+      ${bars(rank(sectors), () => css("--accent"))}</section>
+    <section><h3>Recipient countries by capital</h3>
+      ${bars(rank(ctry).map(([k, v]) => [k, v, DATA.countries[k] ? DATA.countries[k].name : k]), k => css(fzVar(k, "line")))}</section>
+    ${(() => {
+      const reg = regFiltered(); if (!reg.length) return "";
+      const byReg = new Map(), bySec = new Map(), byInst = new Map(); let tot = 0;
+      for (const r of reg) { const v = r.amount_eur || 0; tot += v;
+        byReg.set(r.region, (byReg.get(r.region) || 0) + v); bySec.set(r.sector_broad, (bySec.get(r.sector_broad) || 0) + v);
+        byInst.set(r.institution_id, (byInst.get(r.institution_id) || 0) + v); }
+      return `<section><h3>Wider African regional programmes</h3>
+        <p class="hint">${reg.length.toLocaleString("en")} operations, ${fmt(tot)}, covering West Africa, Central Africa, Sub-Saharan Africa or the whole continent. Part of this money reaches Franc Zone countries, but the share is not published, so it is kept out of every Franc Zone total above.</p>
+        <h4 class="sub">By region</h4>${bars(rank(byReg), () => css("--muted"))}
+        <h4 class="sub">By sector</h4>${bars(rank(bySec), () => css("--muted"))}
+        <h4 class="sub">By institution</h4>${bars(rank(byInst, 10).map(([k, v]) => [k, v, k === "Others" ? "Others" : (SHORT[k] || INST[k].name)]), k => k === "Others" ? css("--dim") : css(typeVar[INST[k].type]))}</section>`;
+    })()}
+
+  </div>`;
+  document.querySelectorAll(".ana .seg button").forEach(b => b.onclick = () => { state[b.dataset.k] = b.dataset.v; renderAnalysis(filtered()); });
+  document.getElementById("ov-cc").onchange = e => { state.ovCC = e.target.value; renderAnalysis(filtered()); };
+  const ovSec = document.getElementById("ov-sec");
+  if (ovSec) ovSec.onchange = e => { state.ovSector = e.target.value; renderAnalysis(filtered()); };
+}
+
+// ---------- programmes view
+function progFiltered() {
+  return PROG.filter(p => state.kinds.has(p.kind)
+    && p.countries.some(c => state.cc.has(c) && (!state.focus || !state.focus.cc || c === state.focus.cc))
+    && (!state.part || p.participants.includes(state.part))
+    && (!state.focus || !state.focus.part || p.participants.includes(state.focus.part))
+    && (!state.q || norm(p.name + " " + p.description + " " + p.participants.map(partName).join(" ")).includes(state.q)));
+}
+function updateProgrammes() {
+  const progs = progFiltered();
+  const agg = new Map();
+  for (const p of progs) for (const part of p.participants) {
+    if (!PLACES[part] || (state.part && part !== state.part)) continue;
+    for (const cc of p.countries) {
+      if (!state.cc.has(cc) || !CAPITALS[cc]) continue;
+      const k = part + "|" + cc + "|" + p.kind;
+      const g = agg.get(k) || {part, cc, kind:p.kind, n:0}; g.n++; agg.set(k, g);
+    }
+  }
+  const arcs = [...agg.values()].map(g => ({...g, label: partName(g.part), sLat:PLACES[g.part].lat, sLng:PLACES[g.part].lon,
+    eLat:CAPITALS[g.cc][1], eLng:CAPITALS[g.cc][2], seed: seedOf(g.part + g.cc + g.kind), color: css(kindVar[g.kind]), stroke: 0.1 + 0.05 * Math.min(g.n, 6)}));
+  styleArcs(arcs, true);
+  const used = [...new Set(arcs.map(a => a.part))];
+  setPins(used.map(p => ({lat:PLACES[p].lat, lng:PLACES[p].lon, color: "#ffffff", seed: seedOf(p), text: "",
+    title: partName(p), onclick: () => { state.focus = {part:p}; update(); }})));
+  const withAmt = progs.filter(p => p.amount_eur);
+  document.getElementById("s-total").textContent = "Total: " + progs.length + " programme" + (progs.length === 1 ? "" : "s");
+  let scope = "";
+  if (state.focus) scope = " Showing " + [state.focus.part ? partName(state.focus.part) : "", state.focus.cc ? "in " + ccName(state.focus.cc) : ""].filter(Boolean).join(" ") + ".";
+  document.getElementById("s-text").textContent = `${withAmt.length} publish an amount. Programme amounts overlap with the investments view and with each other, so they are not added up.` + scope;
+  const box = document.getElementById("list");
+  if (!progs.length) { box.innerHTML = `<p class="deal">No programmes match these filters${state.q ? " and search" : ""}. Try another search term, turn a programme kind back on or select more countries.</p>`; return; }
+  const order = Object.fromEntries(KINDS.map((k,i) => [k[0], i]));
+  const list = progs.slice().sort((a,b) => order[a.kind] - order[b.kind] || (b.amount_eur || 0) - (a.amount_eur || 0));
+  box.innerHTML = list.slice(0, state.shown).map(p => `<article class="deal">
+      <div class="kind" style="color:var(${kindVar[p.kind]})">${esc(p.kind)}</div>
+      <h3>${esc(p.name)}</h3>
+      <div class="meta">
+        <span>${p.countries.filter(c => DATA.countries[c]).map(c => esc(ccName(c))).join(", ")}</span>
+        ${p.period ? `<span>${esc(p.period)}</span>` : ""}
+        ${p.amount_eur ? `<span class="amt">${fmt(p.amount_eur)}</span>` : ""}
+      </div>
+      <div class="note">${esc(p.description)}</div>
+      <div class="note">Participants: ${p.participants.map(x => esc(partName(x))).join(", ")}</div>
+      ${p.note ? `<div class="note"><span class="flag">note</span> ${esc(p.note)}</div>` : ""}
+      ${p.source_url ? `<a href="${esc(p.source_url)}" target="_blank" rel="noopener">View source</a>` : ""}
+    </article>`).join("") + (list.length > state.shown ? `<button class="more" id="more">Show ${Math.min(40, list.length - state.shown)} more of ${list.length - state.shown}</button>` : "");
+  const m = document.getElementById("more");
+  if (m) m.onclick = () => { state.shown += 40; updateProgrammes(); };
+}
+
+start(savedMode() === "2d" ? "2d" : "3d");
 })();
 </script>
 </body>
 </html>
 '''
 
-try:
-    TEMPLATE
-except NameError:  # during development the page template is a separate file
-    TEMPLATE = (ROOT / "template.html").read_text(encoding="utf-8")
-
-# ---------------------------------------------------------------- 7. write the page
-own_sources = [
-    {"name": "EU-CFA Public finance tracker data", "provider": "Your tracker (data/tracker.json)", "url": TRACKER_DATA_URL or TRACKER_SITE_URL,
-     "method": "Read at every build" if TRACKER_DATA_URL else "Saved copy in data/tracker.json", "licence": "Same as the tracker's sources (see below)",
-     "provides": f"All deals, institutions, countries and programmes, data of {generated}. Each deal links to its original record."},
-    {"name": "Event log", "provider": "data/events.csv", "url": "", "method": "Hand-checked; every link tested at build",
-     "licence": "Per event", "provides": f"{len(events)} events, each with its own source (listed in the Events tab)."},
-    {"name": "Contracts financed by AFD with EU financial participation", "provider": "AFD open data (opendata.afd.fr)",
-     "url": "https://opendata.afd.fr/explore/dataset/liste-des-marches-finances-par-lafd-avec-la-participation-financiere-de-lunion-e/",
-     "method": "Data feed, read at every build", "licence": "Licence Ouverte / Etalab 2.0",
-     "provides": f"Winning firm, its nationality, amount, date and project for each contract; {len(contracts)} contracts won by European firms in Franc Zone countries are shown as the contractors layer."},
-    {"name": "D3.js graphics library", "provider": "Mike Bostock and contributors", "url": "https://d3js.org", "method": "Downloaded once and embedded",
-     "licence": "ISC", "provides": "Draws the network, the matrix and the timeline."}]
-bundle = {"generated": generated, "built": TODAY.isoformat(), "site": TRACKER_SITE_URL or ("../" if IN_TRACKER else ""), "data_status": data_status,
-          "own_sources": own_sources, "tracker_sources": T.get("sources", []), "tracker_checks": T.get("link_checks", {}),
-          "inst": {k: {"n": v["name"], "t": v["type"], "ms": v["member_state"], "tr": v.get("transparency", "")} for k, v in INST.items()},
-          "countries": {k: {"n": v["name"], "u": v.get("union", "")} for k, v in COUNTRIES.items()},
-          "nodes": list(nodes.values()), "links": [{"s": a, "t": b, **v} for (a, b), v in links.items()],
-          "deals": list(deals.values()), "csec": csec, "ebrd": {"share": EBRD_EU_SHARE, "src": EBRD_SHARE_SRC}, "contracts": contracts, "mjac": mjac, "mco": mco, "pairn": pairn, "top": top, "matrix": matrix, "pairs": pair_detail, "cofin": cofin[:150],
-          "years": years, "timeline": timeline, "events": events, "warnings": warnings, "review": review}
-d3 = REF / "d3.min.js"
-if not d3.exists():
-    d3.write_bytes(get("https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"))
-LIBS = {"three.min.js": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.min.js",
-        "3d-force-graph.min.js": "https://cdn.jsdelivr.net/npm/3d-force-graph@1.73.4/dist/3d-force-graph.min.js"}
-for name, url in LIBS.items():
-    if not (REF / name).exists():
-        (REF / name).write_bytes(get(url))
-html = (TEMPLATE.replace("/*__DATA__*/null", json.dumps(bundle, ensure_ascii=False, separators=(",", ":")).replace("</", "<\\/"))
-                .replace("/*__D3__*/", d3.read_text(encoding="utf-8"))
-                .replace("/*__THREE__*/", (REF / "three.min.js").read_text(encoding="utf-8").replace("console.warn('Scripts", "void('Scripts", 1))
-                .replace("/*__FG3D__*/", (REF / "3d-force-graph.min.js").read_text(encoding="utf-8")))
-(SITE / "index.html").write_text(html, encoding="utf-8")
-json.dump({"hash": _hash, "generated": generated, "built": TODAY.isoformat()}, open(_state, "w"))
-print(f"site/index.html {len(html.encode()) / 1e6:.2f} MB | {len(nodes)} nodes, {len(links)} links, {len(deals)} deals, "
-      f"{len(cofin)} co-financed projects, {len(events)} events, {len(warnings)} warnings")
-for w in warnings:
-    print("warning:", w)
+if __name__ == "__main__":
+    main(sys.argv[1:] or FETCH_STEPS + ["normalize", "build"])
