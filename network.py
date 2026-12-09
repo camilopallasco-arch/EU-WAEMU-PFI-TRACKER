@@ -87,6 +87,8 @@ for a in T["allocations"]:
     d = deals.setdefault(inv["investment_id"], {"id": inv["investment_id"], "i": inv["institution_id"], "t": inv["title"][:160],
                                                 "y": inv.get("year") or "", "n": inv.get("instrument", ""), "s": inv.get("sector_broad", ""),
                                                 "u": inv.get("source_url", ""), "g": inv.get("impl_agency", ""), "gm": inv.get("impl_ms", ""), "gu": inv.get("efsd_guarantee", ""), "v": 0.0, "c": [], "e": False})
+    if inv.get("cofunders") and "cf" not in d:
+        d["cf"] = inv["cofunders"]; d["cp"] = inv.get("cofund_project") or inv["investment_id"]
     d["v"] += a.get("amount_attributed_eur") or 0
     d["c"].append(a["country"])
     if a.get("attribution_method") == "equal_split_estimate":
@@ -413,65 +415,53 @@ for ai, a in enumerate(top):
         if shared:
             pair_detail[f"{a}|{b}"] = [[k[0], k[1], round(x), round(y)] for k, x, y in shared[:25]]
 
-STOP = set("""projet project programme program programa support appui appuis renforcement strengthening financement financing development developpement
-du des les la le de et pour and the for of in au aux en dans sur with par loan pret grant investment investissement phase facility fund fonds
-national nationale regional services service capacite capacity sector secteur public publique additional additionnel contrat convention
-contribution agreement tranche force mise oeuvre urgence budgetaire budget sectoriel sectoriels activity under preparation assistance technique
-technical emergency corona covid jeunesse youth formation professionnelle insertion women femmes gestion management access acces
-objectifs durable sustainable flagship initiative""".split())
-# place names: shared place names say nothing about a shared project
-PLACES = set("""africa afrique ouest west central centrale sahel ghana nigeria guinee guinea mauritanie mauritania gambie gambia liberia sierra leone
-dakar abidjan bamako ouagadougou niamey cotonou porto novo lome bissau yaounde douala bangui ndjamena brazzaville pointe noire libreville malabo kribi
-kayes koulikoro sikasso segou mopti tombouctou timbuktu kidal menaka taoudeni tillaberi tahoua maradi zinder dosso agadez diffa sahel kaya bobo dioulasso
-koudougou boucle mouhoun centre nord sud est ziguinchor casamance thies kaolack saint louis tambacounda matam kolda sedhiou kedougou fatick louga
-diourbel kaffrine yamoussoukro bouake korhogo daloa san pedro man atlantique borgou alibori atacora donga zou collines mono couffo plateau oueme
-kara savanes maritime centrale extreme garoua maroua ngaoundere bertoua ebolowa bamenda buea logone chari ouaddai kanem moyen ogooue franceville
-port gentil oyem""".split())
-def toks(t):
-    t = unicodedata.normalize("NFKD", t or "").encode("ascii", "ignore").decode().lower()
-    return {w for w in re.findall(r"[a-z]{4,}", t) if w not in STOP and w not in PLACES}
-country_words = {w for c in COUNTRIES.values() for w in toks(c["name"])}
-df = collections.Counter(w for d in deals.values() for w in toks(d["t"]))
-by_cc = collections.defaultdict(list)
+# Co-financing: recorded ONLY when a source states that two or more European public financial institutions fund the
+# same project. Accepted statements: (1) a publisher's own IATI record (or its parent project record) names another
+# European institution as a funder alongside its own money; (2) the Commission's list of approved blending operations
+# (EU grant + lead finance institution); (3) an EBRD project page saying the project is co-financed with, or financed
+# alongside, a named European institution; (4) data/cofinancing_verified.csv, checked by hand (each row: a source and a quote).
+# Similar titles, shared place names or shared sectors are NOT evidence and are never used.
+COFIN_STATED = re.compile(r"co-?financ|alongside|in parallel with|parallel financ|grant from|loan from|financing from|investment grant", re.I)
+groups = {}
+def cof_add(key, d, iid, as_named, evidence, src):
+    if iid not in INST or iid == d["i"]:
+        return
+    g = groups.setdefault(key, {"deals": {}, "ev": {}, "c": set()})
+    g["deals"][d["id"]] = d; g["c"].update(d["c"])
+    g["ev"].setdefault(iid, {"i": iid, "as": as_named, "e": evidence, "u": src})
 for d in deals.values():
-    if d["v"] > 0:
-        for cc in d["c"]:
-            by_cc[cc].append(d)
-# a pair of deals from different institutions is a candidate when, in the same country and within three years,
-# their titles share one very distinctive word (a dam, railway or company name) or two distinctive words.
-groups = collections.defaultdict(dict)   # (country, key word) -> {deal id: deal}
-evidence = collections.defaultdict(set)
-for cc, ds in by_cc.items():
-    for x in range(len(ds)):
-        for y in range(x + 1, len(ds)):
-            p, q = ds[x], ds[y]
-            if p["i"] == q["i"]:
-                continue
-            if p["y"] and q["y"] and abs(int(p["y"]) - int(q["y"])) > 3:
-                continue
-            shared = (toks(p["t"]) & toks(q["t"])) - country_words
-            rare = sorted((w for w in shared if df[w] <= 5 and len(w) >= 6), key=lambda w: df[w])
-            fairly = [w for w in shared if df[w] <= 15]
-            if not rare and len(fairly) < 2:
-                continue
-            key = (cc, rare[0] if rare else " ".join(sorted(fairly)[:2]))
-            groups[key][p["id"]] = p; groups[key][q["id"]] = q
-            evidence[key].update(rare or fairly)
+    for cf in d.get("cf") or []:
+        cof_add((d["i"], d.get("cp") or d["id"]), d, cf["id"], cf.get("as_named", ""), cf.get("evidence", ""), cf.get("src", d["u"]))
+    if d["i"] == "ebrd" and d.get("eu"):
+        for iid, quote in d["eu"].items():
+            if COFIN_STATED.search(quote):
+                cof_add(("ebrd", d["id"]), d, iid, iid, f"EBRD project page: \u201c{quote}\u201d", d.get("psd") or d["u"])
+verified_path = DATA / "cofinancing_verified.csv"
+if verified_path.exists():   # deal id, co-funding institution id, source url, quote from the source
+    for r in csv.DictReader(open(verified_path, encoding="utf-8-sig")):
+        d = deals.get((r.get("deal_id") or "").strip())
+        if d and r.get("source_url") and r.get("quote"):
+            cof_add(("hand", d["id"]), d, (r.get("cofunder_id") or "").strip(), r.get("cofunder_id", ""), f"Checked by hand: \u201c{r['quote'].strip()}\u201d", r["source_url"].strip())
+        else:
+            warnings.append(f"cofinancing_verified.csv: row for deal {r.get('deal_id')!r} skipped (unknown deal, or no source or quote).")
 cofin = []
-for key, members in groups.items():
-    ms = sorted(members.values(), key=lambda d: -d["v"])
-    if len({m["i"] for m in ms}) < 2 or len(ms) > 10:
+for (pub, _), g in groups.items():
+    ds = sorted(g["deals"].values(), key=lambda d: -d["v"])
+    title = ds[0]["t"]
+    m = [[d["i"], d["t"], d["y"], round(d["v"]), d["u"]] for d in ds]
+    m += [[e["i"], title, ds[0]["y"], None, e["u"]] for e in g["ev"].values()]
+    cofin.append({"c": sorted(g["c"]), "p": pub, "m": m, "ev": list(g["ev"].values()), "v": round(sum(d["v"] for d in ds))})
+# the Commission's list of approved blending operations: each row states that the EU grant and its lead finance
+# institution fund the same project (taken as written in the list, not matched to any deal record)
+EU_BLEND = "eu-blending" if "eu-blending" in INST else "eu-intpa"
+for b in T.get("blending_cofin", []):
+    if b.get("lead_id") not in INST:
         continue
-    cofin.append({"w": sorted(evidence[key])[:5], "c": [key[0]],
-                  "m": [[m["i"], m["t"], m["y"], round(m["v"]), m["u"]] for m in ms], "v": round(sum(m["v"] for m in ms))})
-# the same project can surface under two key words: keep one entry per set of deals
-seen_sets, uniq = set(), []
-for c in sorted(cofin, key=lambda x: -x["v"]):
-    sig = frozenset(m[1] + m[0] for m in c["m"])
-    if sig in seen_sets:
-        continue
-    seen_sets.add(sig); uniq.append(c)
-cofin = uniq
+    ev = f"Commission list of approved blending operations: \u2018{b['title']}\u2019 ({b['year']}), lead finance institution {b['lead']}; EU contribution \u20ac{b['eu_eur'] / 1e6:.2f}m in a \u20ac{b['total_eur'] / 1e6:.1f}m project"
+    cofin.append({"c": [b["country"]], "p": EU_BLEND, "v": b["eu_eur"],
+                  "m": [[EU_BLEND, b["title"], b["year"], b["eu_eur"], b["src"]], [b["lead_id"], b["title"], b["year"], None, b["src"]]],
+                  "ev": [{"i": b["lead_id"], "as": f"Lead finance institution: {b['lead']}", "e": ev, "u": b["src"]}]})
+cofin.sort(key=lambda c: -c["v"])
 co_count = collections.Counter()
 for c in cofin:
     ins = sorted({m[0] for m in c["m"]})
@@ -1066,7 +1056,7 @@ function drillPanel(x) {
     <details class="more" data-sec="sector"><summary>Sectors<span class="meta">${secRows.length}</span></summary>${chk("sector")}${secRows.length ? bars(secRows.map(([s, o]) => [s, o.v]), css("--k-sec")) : `<p class="hint">None recorded.</p>`}</details>
     <details class="more" data-sec="contractor"><summary>Contractors paid by ${esc(iname)}<span class="meta">${x.contracts.length}</span></summary>${x.contracts.length ? chk("contractor") + x.contracts.map(c => `<div class="deal">${esc(c.f)}<div class="meta">${esc(c.o || c.p)}${c.d ? ", " + esc(c.d) : ""}</div><div class="meta"><span class="amt">${c.v ? fmt(c.v) : esc(c.amt_txt || "amount not published")}</span>${c.parts > 1 ? ` · ${c.parts} partners` : ""}${c.src ? ` · <a href="${esc(c.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No contract paid by ${esc(iname)} in ${esc(cname)} is published in the sources used (AFD open data on contracts with EU participation, national procurement portals, World Bank awards).</p>`}</details>
     <details class="more" data-sec="framework"><summary>Frameworks<span class="meta">${x.fws.length}</span></summary>${x.fws.length ? chk("framework") + x.fws.map(f => `<div class="deal">${esc(f.l)}<div class="meta">${esc(f.fk || "")}${f.src ? ` · <a href="${esc(f.src)}" target="_blank" rel="noopener">source</a>` : ""}</div></div>`).join("") : `<p class="hint">No framework links ${esc(iname)} (or its member state) to ${esc(cname)}.</p>`}</details>
-    <details class="more"><summary>Other investors<span class="meta">${x.cof.length}</span></summary>${x.cof.length ? x.cof.map(c => `<div class="deal">${[...new Set(c.m.map(m => m[0]))].map(m => esc(shortName(instName(m)))).join(" + ")}<div class="meta">shared words: ${esc(c.w.join(", "))}</div></div>`).join("") + `<p class="hint">Co-financing found by matching deal titles.</p>` : `<p class="hint">No co-financing found by title matching.</p>`}</details>`;
+    <details class="more"><summary>Other investors<span class="meta">${x.cof.length}</span></summary>${x.cof.length ? x.cof.map(c => `<div class="deal">${[...new Set(c.m.map(m => m[0]))].map(m => esc(shortName(instName(m)))).join(" + ")}${cofEv(c)}</div>`).join("") + `<p class="hint">Only projects where a source states that these institutions fund the same project.</p>` : `<p class="hint">No co-financing stated in the sources.</p>`}</details>`;
   html += `<h3>Deals (${x.deals.length})</h3>` + (x.deals.length ? x.deals.map(d => `<div class="deal">${esc(d.t)}<div class="meta">${d.y ? esc(d.y) : "no date"} · ${esc(d.n)}${d.s ? " · " + esc(d.s) : ""}${d.c.length > 1 ? " · also " + d.c.filter(c => c !== x.cc).map(c => esc((D.countries[c] || {}).n || c)).join(", ") : ""}${d.gu ? " · EU EFSD+ guarantee" : ""}</div>
       <div class="meta"><span class="amt">${d.v ? fmt(d.v) : "amount not published"}</span>${d.v && d.c.length > 1 ? ` · ${esc(cname)}'s share ${fmt(x.share(d))} (estimate)` : ""}${d.e ? " · estimated share" : ""} · <a href="${esc(d.u)}" target="_blank" rel="noopener">source</a></div></div>`).join("") : "");
   $("#netpanel").innerHTML = html;
@@ -1162,7 +1152,7 @@ function drillSheets(x) {
   const ctot = all.reduce((t, d) => t + share(d), 0);
   const byInst = {}; all.forEach(d => { const o = byInst[d.i] = byInst[d.i] || {n: 0, v: 0, secs: {}, cells: new Set()}; o.n++; o.v += share(d); o.secs[d.s || "Sector not recorded"] = (o.secs[d.s || "Sector not recorded"] || 0) + share(d); o.cells.add(d.s || "Sector not recorded"); });
   const rankList = Object.entries(byInst).sort((a, b) => b[1].v - a[1].v), rank = rankList.findIndex(([i]) => i === x.i) + 1;
-  // which deals are co-financed, and with whom (title matching, as in the overlap report)
+  // which deals are co-financed, and with whom (only where a source states it)
   const cofOf = {}; x.cof.forEach(c => c.m.forEach(m => { if (m[0] === x.i) cofOf[m[4]] = (cofOf[m[4]] || []).concat(c.m.filter(o => o[0] !== x.i).map(o => o[0])); }));
   // instruments
   const ins = {}; mine.forEach(d => { const k = instr(d); ins[k] = ins[k] || {n: 0, v: 0, np: 0}; ins[k].n++; ins[k].v += share(d); if (!d.v) ins[k].np++; });
@@ -1212,7 +1202,7 @@ function drillSheets(x) {
     [{h: "Contractors, frameworks"}], ["Contracts paid by this institution in " + cname, x.contracts.length], ["Frameworks linking the two", x.fws.length ? x.fws.map(f => f.l).join("; ") : "none"],
     [{h: "About this file"}], ["Data", "EU-CFA Public Finance Tracker data of " + D.generated], ["Exported", new Date().toISOString().slice(0, 10)],
     ["Methods", "See the sheet 'Methods and sources'"]].concat(D.site ? [["Tracker", L(D.site)]] : []);
-  const dealHead = ["Title", "Year", "Sector", "Instrument", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "Implementing or delegating organisation (as in the source)", "EU guarantee", "EU or member-state money named", "Co-financed with (title matching)", "Source"];
+  const dealHead = ["Title", "Year", "Sector", "Instrument", "Deal amount (EUR)", `Share credited to ${cname} (EUR)`, "Share is an estimate", "All countries of the deal", "Implementing or delegating organisation (as in the source)", "EU guarantee", "EU or member-state money named", "Co-financed with (stated in a source)", "Source"];
   const dealRow = d => [d.t, d.y || "no date", d.s || "", instr(d), d.v ? d.v : NP, d.v ? share(d) : "",
     d.c.length > 1 ? "yes: split equally between " + d.c.length + " countries" : d.e ? "yes: estimated share in the source" : "no",
     d.c.map(cn).join(", "), d.g ? d.g + (d.gm ? " (" + d.gm + ")" : "") : "", d.gu || "", d.eu ? Object.keys(d.eu).map(instName).join(", ") : "",
@@ -1236,7 +1226,8 @@ function drillSheets(x) {
   gu.forEach(d => inv.push(["EU guarantee (EFSD+)", "European Union", d.t, d.v || NP, "Covers part of the risk; not additional EU money", L(d.u, "source record")]));
   mine.filter(d => d.g).forEach(d => inv.push(["Implementing agency", d.g + (d.gm ? " (" + d.gm + ")" : ""), d.t, d.v || NP, "Implements this money for " + shortName(iname), L(d.u, "source record")]));
   mine.filter(d => d.eu && Object.keys(d.eu).length).forEach(d => Object.entries(d.eu).forEach(([k, q]) => inv.push(["EU or member-state money named", instName(k), d.t, "", q, L(d.u, "source record")])));
-  x.cof.forEach(c => c.m.filter(m => m[0] !== x.i).forEach(m => inv.push(["Co-financier (title matching)", instName(m[0]), m[1], m[3] || NP, "Shared words: " + c.w.join(", ") + (m[2] ? "; year " + m[2] : ""), L(m[4], "source record")])));
+  x.cof.forEach(c => { (c.ev || []).filter(e => e.i !== x.i).forEach(e => inv.push(["Co-funder (stated in a source)", instName(e.i), c.m[0][1], "", e.e, L(e.u, "source")]));
+    if (c.p !== x.i) c.m.filter(m => m[0] === c.p && m[3] !== null).forEach(m => inv.push(["Co-funder (stated in a source)", instName(m[0]), m[1], m[3] || NP, "Its own record names " + shortName(iname) + " as a co-funder", L(m[4], "source record")])); });
   const con = [["Contract holder", "Member state of the holder", "Object", "Project", "Date", "Contract amount (EUR)", "Partners", "Share credited to this holder (EUR)", "Paid by", "Source"]]
     .concat(x.contracts.length ? x.contracts.flatMap(c => (c.g && c.g.length ? c.g : [[c.f, c.ms]]).map(([g, m]) => [g, m || "", c.o || "", c.p || c.proj || "", c.d || "",
       c.v ? c.v : (c.amt_txt || NP), c.parts || 1, c.v ? (c.parts > 1 ? c.v / c.parts : c.v) : "", c.paid || "", L(c.src, "source")]))
@@ -1256,7 +1247,7 @@ function drillSheets(x) {
     ["Overlap in this country (%)", "Share of the sectors where at least one of the two institutions is active in this country in which both are active (Jaccard index). Deals without a published amount count, since they show presence."],
     ["Overlap amount (EUR)", "For each shared sector, the smaller of the two institutions' amounts, added up: the money that could be duplicated."],
     ["Overlap across the Franc Zone (%)", "The same Jaccard index computed over country–sector cells in all 14 countries, as in the network's Overlap tab and the overlap report. Computed for the 24 largest institutions."],
-    ["Co-financed projects", "Deals of different institutions in the same country whose titles share rare words (for example a place or a project name). Found automatically: check the source records before citing."],
+    ["Co-financed projects", "Counted only when a source states that two or more European public financial institutions fund the same project: the publisher's own IATI record (or its parent project record) naming another European institution as a funder alongside its own money; the Commission's list of approved blending operations (EU grant and its lead finance institution); an EBRD project page stating co-financing with a named institution; or a row checked by hand with its source and quote. Similar titles, shared places and shared sectors are never used. The statement and its source are given in the Investors sheet."],
     ["Concentration (HHI)", "Herfindahl–Hirschman index of the institutions' shares of European money in that sector and country (0–10,000). Above 2,500: one or two institutions dominate."],
     ["Lead institution", "The institution with the largest amount in that sector in this country."],
     [{h: "Other"}],
@@ -1428,7 +1419,7 @@ function panel(n) {
     html += `<h3>Countries</h3>${bars(grp("country"), css("--waemu"))}<h3>Sectors</h3>${bars(grp("sector"), css("--k-sec"))}`;
     if (grp("agency").length) html += `<h3>EU funds entrusted to implementing agencies</h3>${bars(grp("agency"), css("--k-ag"))}`;
     const co = D.cofin.filter(c => c.m.some(m => m[0] === id)).slice(0, 6);
-    if (co.length) html += `<h3>Co-financed projects</h3>` + co.map(c => `<div class="deal">${c.m.map(m => esc(shortName(instName(m[0])))).filter((v,i,a) => a.indexOf(v) === i).join(" + ")} <span class="meta">(shared words: ${esc(c.w.join(", "))})</span></div>`).join("");
+    if (co.length) html += `<h3>Co-financed projects</h3>` + co.map(c => `<div class="deal">${c.m.map(m => esc(shortName(instName(m[0])))).filter((v,i,a) => a.indexOf(v) === i).join(" + ")} ${cofEv(c)}</div>`).join("");
     const inP = ds.filter(dealOk), noAmt = inP.filter(d => !d.v).length;
     html += `<h3>All deals (${inP.length.toLocaleString("en")})</h3><p class="hint">Every deal ${SINCE ? "since " + SINCE + " (undated deals left out)" : "since 1999"}, largest first${noAmt ? `; ${noAmt} without a published amount ${noAmt === 1 ? "is" : "are"} at the end` : ""}. Each links to its source record.</p>${dealList(ds, Infinity)}`;
   } else if (n.k === "country") {
@@ -1537,7 +1528,7 @@ function drawMatrix() {
   const col = v => `rgba(64,232,255,${(0.1 + 0.9 * (v / max)).toFixed(3)})`;
   let h = `<p class="hint" style="max-width:760px;margin:0 0 10px">${jac
     ? "Overlap %: of all the country–sector combinations where at least one of the two institutions is active, the share where both are. 0% = never in the same place on the same topic; 100% = always."
-    : "Co-financed projects: the number of projects both institutions finance, found by matching their deal titles in the same country (evidence in the panel)."} ${$("#ovo").value === "avg"
+    : "Co-financed projects: the number of projects that a source states both institutions fund (the publisher's own IATI record, the Commission's blending list or the EBRD's project page). Evidence in the panel."} ${$("#ovo").value === "avg"
       ? `Institutions are ordered by their average ${jac ? "overlap" : "number of co-financed projects"} with the other ${ids.length - 1} shown, highest first (hover a name for its average).`
       : "Institutions are ordered by total euros in the Franc Zone, largest first."}</p>`;
   h += `<table><tr><th></th>${ids.map(b => `<th class="col"><div>${esc(shortName(instName(b)))}</div></th>`).join("")}</tr>`;
@@ -1571,10 +1562,12 @@ function pairPanel(a, b) {
     `<h3>Co-financed projects</h3>` + (co.length ? co.map(cofinHtml).join("") : `<p class="hint">No project found in both records.</p>`);
 }
 function cofinHtml(c) { return `<div class="deal"><b>${c.m.map(m => esc(shortName(instName(m[0])))).filter((v,i,a) => a.indexOf(v) === i).join(" + ")}</b>, ${c.c.map(x => esc((D.countries[x] || {}).n || x)).join(", ")}
-  <div class="meta">Evidence: both records name ${esc(c.w.join(", "))}</div>` + c.m.map(m => `<div class="meta">· ${esc(shortName(instName(m[0])))}: ${esc(m[1])}${m[2] ? " (" + esc(m[2]) + ")" : ""} <span class="amt">${fmt(m[3])}</span> <a href="${esc(m[4])}" target="_blank" rel="noopener">source</a></div>`).join("") + `</div>`; }
+` + c.m.filter(m => m[3] !== null).map(m => `<div class="meta">· ${esc(shortName(instName(m[0])))}: ${esc(m[1])}${m[2] ? " (" + esc(m[2]) + ")" : ""} <span class="amt">${m[3] ? fmt(m[3]) : "amount not published"}</span> <a href="${esc(m[4])}" target="_blank" rel="noopener">source</a></div>`).join("") + cofEv(c) + `</div>`; }
+// the statement that two institutions fund the same project, with its source
+function cofEv(c) { return (c.ev || []).map(e => `<div class="meta">· ${esc(shortName(instName(e.i)))} named as co-funder${e.as && e.as !== e.i ? " (as “" + esc(e.as.replace(/^[A-Z]{2}(-[A-Z0-9]+)+\s+/, "")) + "”)" : ""}: ${esc(e.e)} <a href="${esc(e.u)}" target="_blank" rel="noopener">source</a></div>`).join(""); }
 function ovlIntro() {
-  $("#ovlpanel").innerHTML = `<h2>Overlap</h2><p class="hint">Two measures, chosen with "Measure": the overlap %, the share of the country–sector combinations where at least one of two institutions is active in which both are; and the number of projects both co-finance. The diagonal marks each institution. Click a cell for the shared countries and sectors and the projects both finance.</p>
-    <h3>Co-financed projects (${D.cofin.length})</h3><p class="hint">Deals from different institutions in the same country, within three years, whose titles share distinctive words (for example a dam or company name). The evidence is shown with each match; check the sources before citing.</p>` + D.cofin.slice(0, 25).map(cofinHtml).join("");
+  $("#ovlpanel").innerHTML = `<h2>Overlap</h2><p class="hint">Two measures, chosen with "Measure": the overlap %, the share of the country–sector combinations where at least one of two institutions is active in which both are; and the number of projects that a source states both fund. The diagonal marks each institution. Click a cell for the shared countries and sectors and the projects both finance.</p>
+    <h3>Co-financed projects (${D.cofin.length})</h3><p class="hint">Only projects where a source states that two or more European institutions fund the same project: the publisher's own IATI record naming another institution as a funder, the Commission's list of blending operations (EU grant and lead finance institution), or the EBRD's project page. Similar titles, shared places or shared sectors are never counted. The statement and its source are shown with each project.</p>` + D.cofin.slice(0, 25).map(cofinHtml).join("");
 }
 ovlIntro();
 
@@ -1731,8 +1724,8 @@ $("#about").innerHTML = `<h2>About this tracker</h2>
   <h2>Scope</h2><ul><li>Included: European development banks and DFIs, national promotional banks, export credit agencies, EU institutions (the EIB, the European Commission, the EU Trust Fund for Africa, EU blending grants, the EU-Africa Infrastructure Trust Fund, ElectriFI and AgriFI), and World Bank-managed trust funds financed only by European donors.</li>
   <li>Not included: the EBRD, EU humanitarian aid and foreign-policy instruments, and non-European financiers.</li></ul>
   <h2>Method</h2><ul><li>Network: links are weighted by euros attributed to Franc Zone countries since 1999. EU money implemented by a member-state agency (AFD, GIZ, Expertise France, Enabel and others) is linked from the EU institution to that agency and counted under the EU.</li>
-  <li>Overlap %: for two institutions, the share of the country–sector combinations where at least one of them is active in which both are (0% to 100%; deals with unpublished amounts count as activity). Co-financed projects: the number of projects both finance, found by matching their deal titles (see below).</li>
-  <li>Co-financed projects: deals by different institutions in the same country, within three years of each other, whose titles share distinctive words. The shared words are shown as evidence. This is a rule-based match: check the sources before citing a project as co-financed.</li>
+  <li>Overlap %: for two institutions, the share of the country–sector combinations where at least one of them is active in which both are (0% to 100%; deals with unpublished amounts count as activity). Co-financed projects: the number of projects that a source states both fund (see below).</li>
+  <li>Co-financed projects: counted only when a source states that two or more European public financial institutions fund the same project: (1) the publisher's own IATI record, or its parent project record, names another European institution as a funding organisation alongside its own money (an institution named only as implementer is delegated money, not a co-funder); (2) the Commission's list of approved blending operations, which names the lead finance institution of each EU blending grant; (3) an EBRD project page stating the project is co-financed with, or financed alongside, a named institution; (4) a row checked by hand in data/cofinancing_verified.csv, with its source and quote. Similar titles, shared place names and shared sectors are never used.</li>
   <li>Events: hand-checked, each with its source; the build tests every source link and lists any that fail under Events.</li></ul>
   <h2>Data</h2><p>Tracker data dated ${esc(D.generated)}; this page built on ${esc(D.built)}. Every deal links to its source record.</p>` + transparencySection() + actorDirectory();
 
