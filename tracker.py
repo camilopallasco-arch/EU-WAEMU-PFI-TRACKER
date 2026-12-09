@@ -440,6 +440,128 @@ def step_edfimc():
     json.dump(out, open("raw/edfimc/projects.json", "w"), ensure_ascii=False, indent=0)
     print(len(out), "ElectriFI/AgriFI projects in Franc Zone countries")
 
+
+# ---------------------------------------------------------------- co-financing evidence in project documents (monthly)
+# Sentences that name another European public financial institution together with an explicit co-financing phrase.
+# They are CANDIDATES: each one is shown on the network's Overlap tab and in data/network/cofinancing_to_check.csv,
+# and counts as co-financing only after it has been checked by hand (confirmed = yes in that file).
+COFIN_ORG = [("afd", r"\bAFD\b|Agence Fran[cç]aise de D[ée]veloppement|French Development Agency"),
+             ("kfw-db", r"\bKfW\b|Kreditanstalt f"), ("eib", r"\bEIB\b|\bBEI\b|European Investment Bank|Banque europ[ée]enne d.investissement"),
+             ("eu-intpa", r"\bEuropean Union\b|\bUnion europ[ée]enne\b|\bl.UE\b|\bde l.UE\b|\bthe EU\b|\bEU grant|\bEU contribution|European Commission|Commission europ[ée]enne|"
+                          r"European Development Fund|Fonds europ[ée]en de d[ée]veloppement|\bFED\b|Africa Investment Platform|\bEU-?AITF\b|Africa Infrastructure Trust Fund|fonds d[ée]l[ée]gu[ée]s"),
+             ("proparco", r"Proparco"), ("fmo", r"\bFMO\b"), ("deg", r"\bDEG\b"), ("bio", r"Belgian Investment Company|\bBIO\b(?! ?(diversit|mass|gas|logi|fuel|-?PAP))"),
+             ("finnfund", r"Finnfund"), ("swedfund", r"Swedfund"), ("ifu", r"Impact Fund Denmark|\bIFU\b"), ("oeeb", r"\bOeEB\b|Development Bank of Austria"),
+             ("cofides", r"COFIDES"), ("ebrd", r"\bEBRD\b|\bBERD\b"), ("cdp", r"Cassa Depositi")]
+COFIN_PHRASE = (r"(?i)co-?financ|cofinanc|co-?fund|co-?lend|co-?invest|alongside|aux c[oô]t[ée]s d|in parallel with|parallel financ|financement parall[eè]le|"
+                r"jointly financ|conjointement|together with|blended with|combined with|coupled with|grant from|loan from|pr[eê]t (de l|souverain)|subvention (de l|sur fonds)|"
+                r"financ(ed|ing|é|ée|és|ées|era|ement) (by|par|from|de la|du|de l|conjoint)|mutual reliance|confiance mutuelle|syndicat|chef de file|lead financ")
+COFIN_NOT = (r"(?i)in line with (the )?EU|EU (standards|requirements|directive|taxonomy|legislation|law|regulation)|conform[eé]ment aux (normes|exigences)|"
+             r"procurement (rules|procedures)|passation des march|Global Gateway (strategy|priorities|ambition)|aligned with|Together with EDFIs and the EIB we promote|Key numbers EDFI MC|"
+             r"compl[ée]mentaire|en compl[ée]ment|complements? (the|earlier)|[ée]tude.{0,40}financ[ée]e? par|study financed by|consultant")
+
+def _cofin_text(data, is_pdf):
+    import re, html as H, io
+    if is_pdf:
+        try:
+            from pypdf import PdfReader
+            return " ".join((pg.extract_text() or "") for pg in PdfReader(io.BytesIO(data)).pages[:40])
+        except Exception:
+            import subprocess, tempfile
+            with tempfile.NamedTemporaryFile(suffix=".pdf") as f:
+                f.write(data); f.flush()
+                try:
+                    return subprocess.run(["pdftotext", f.name, "-"], capture_output=True, text=True, timeout=120).stdout
+                except Exception:
+                    return ""
+    t = data.decode("utf-8", "replace")
+    t = re.sub(r"(?s)<script.*?</script>|<style.*?</style>|<nav.*?</nav>|<footer.*?</footer>|<header.*?</header>", " ", t)
+    return H.unescape(re.sub(r"<[^>]+>", " ", t))
+
+def cofin_scan(text, self_id):
+    import re
+    out = []
+    t = re.sub(r"\s+", " ", text or "")
+    for sent in re.split(r"(?<=[.;!?])\s+(?=[A-ZÀ-Ý«“\"(])", t):
+        sent = sent.strip()
+        if not (25 < len(sent) < 700) or not re.search(COFIN_PHRASE, sent) or re.search(COFIN_NOT, sent):
+            continue
+        named = [i for i, rx in COFIN_ORG if i != self_id and re.search(rx, sent)]
+        if self_id == "proparco":
+            named = [i for i in named if i != "afd" or re.search(r"(?i)co-?financ|cofinanc|financed by AFD and|AFD and Proparco", sent)]
+        if named:
+            out.append([named, sent[:600]])
+    return out
+
+def step_cofin():
+    """Reads project documents for statements that two European institutions fund the same project:
+    EIB project pages and their Environmental and Social Data Sheets, AFD project sheets (PDF), AFD's open data
+    'cofinancier' column, and the project pages of Proparco, BIO, OeEB, EDFI MC, Finnfund, Swedfund, IFU, DEG and COFIDES.
+    Static documents (PDFs) are read once; web pages again after 90 days."""
+    import json, re, time, datetime, pathlib, urllib.request, urllib.parse
+    out = pathlib.Path("raw/cofin"); out.mkdir(parents=True, exist_ok=True)
+    cache_path = out / "cache.json"
+    cache = json.load(open(cache_path, encoding="utf-8")) if cache_path.exists() else {}
+    UA = {"User-Agent": "Mozilla/5.0 (EU-CFA tracker; research)"}
+    today = datetime.date.today()
+    def get(u, timeout=60):   # accented letters in addresses (BIO's pages) are encoded first
+        u = urllib.parse.quote(u, safe=":/?&=%#+,;@!$'()*~")
+        return urllib.request.urlopen(urllib.request.Request(u, headers=UA), timeout=timeout).read()
+    import logging
+    logging.getLogger("pypdf").setLevel(logging.ERROR)   # damaged PDFs: no flood of warnings in the run log
+    FZ = {"SN", "BF", "CI", "ML", "NE", "TG", "BJ", "GW", "CM", "CF", "TD", "CG", "GQ", "GA"}
+    prev = pathlib.Path("data/tracker.json")
+    invs = json.load(open(prev, encoding="utf-8"))["investments"] if prev.exists() else []
+    PAGE_INST = {"eib", "proparco", "bio", "oeeb", "edfi-mc", "finnfund", "swedfund", "ifu", "deg", "cofides"}
+    todo = []   # (url, institution, kind, parent)
+    for i in invs:
+        u = i.get("source_url") or ""
+        if i["institution_id"] in PAGE_INST and u.startswith("http") and "d-portal" not in u and not u.lower().endswith(".pdf"):
+            todo.append((u, i["institution_id"], "page", ""))
+    # AFD project sheets (one PDF per project) for Franc Zone projects
+    try:
+        fiches = json.loads(get("https://opendata.afd.fr/api/explore/v2.1/catalog/datasets/fiches-projets-copie/exports/json", 120))
+        for r in fiches:
+            n = r.get("numero") or ""
+            if n[1:3] in FZ and r.get("pdf"):
+                todo.append(("https://eu.ftp.opendatasoft.com/afd/PDF/" + urllib.parse.quote(r["pdf"]), "afd", "afd_sheet", n))
+    except Exception as e:
+        print("   AFD project sheets list not read:", e)
+    # AFD open data: the 'cofinancier' column (structured, AFD's own statement)
+    try:
+        rows = json.loads(get("https://opendata.afd.fr/api/explore/v2.1/catalog/datasets/donnees-aide-au-developpement-afd/exports/json"
+                              "?select=id_projet,id_concours,nom_du_projet_pour_les_instances,pays_de_realisation,cofinancier,cofinanciers_o_n,lien_fiche_projet", 180))
+        json.dump([r for r in rows if r.get("cofinancier")], open(out / "afd_cofinancier.json", "w", encoding="utf-8"), ensure_ascii=False)
+        print("   AFD open data: projects with a named co-financier:", sum(1 for r in rows if r.get("cofinancier")))
+    except Exception as e:
+        print("   AFD open data not read (last saved file kept):", e)
+    seen, n_new, n_hits = set(), 0, 0
+    for u, inst, kind, parent in todo:
+        if u in seen:
+            continue
+        seen.add(u)
+        c = cache.get(u)
+        is_pdf = kind == "afd_sheet" or u.lower().endswith(".pdf")
+        if c and c.get("ok") and (is_pdf or (today - datetime.date.fromisoformat(c["checked"])).days < 90):
+            continue
+        try:
+            data = get(u)
+            text = _cofin_text(data, is_pdf)
+            hits = cofin_scan(text, inst)
+            entry = {"checked": today.isoformat(), "ok": True, "inst": inst, "kind": kind, "parent": parent, "hits": hits}
+            if inst == "eib" and kind == "page":   # the project's Environmental and Social Data Sheets
+                html_ = data.decode("utf-8", "replace")
+                for rid, lab in re.findall(r'<a href="https://www\.eib\.org/en/registers/all/(\d+)"[^>]*>(.*?)</a>', html_, re.S):
+                    if "ESDS" in lab:
+                        todo.append((f"https://www.eib.org/attachments/registers/{rid}.pdf", "eib", "eib_esds", u))
+            cache[u] = entry; n_new += 1; n_hits += len(hits)
+        except Exception as e:
+            cache[u] = {"checked": today.isoformat(), "ok": False, "inst": inst, "kind": kind, "parent": parent, "hits": [], "error": str(e)[:120]}
+        time.sleep(0.3)
+        if len(seen) % 50 == 0:   # saved as it goes: an interrupted run keeps what it has read
+            json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    json.dump(cache, open(cache_path, "w", encoding="utf-8"), ensure_ascii=False, indent=0)
+    print(f"   co-financing evidence: {n_new} documents read now, {n_hits} statements found; {len(cache)} documents in the cache")
+
 def step_normalize():
     """Normalise all raw sources into the tracker data model.
 
@@ -1535,6 +1657,54 @@ def step_normalize():
                 sector_detail=b["sector"], status="Approved", date=b["year"], amount=eu, currency="EUR", shares={cc: None}, method="single_country",
                 basis="EU contribution (blending list)", note=f"From the Commission's list of approved blending operations; no matching record in its IATI data. {tag}.")
             investments[-1]["tags"] = tag
+    # ---- co-financing stated in AFD's open data ('cofinancier' column): AFD's own statement, like its IATI record
+    _afd_cf = RAW / "cofin" / "afd_cofinancier.json"
+    if _afd_cf.exists():
+        _by_proj = {}
+        for inv in investments:
+            m = re.match(r"afd:FR-3-([A-Z]{3}\d{4})", inv["investment_id"])
+            if m and "on the EU's behalf" not in inv["note"]:
+                _by_proj.setdefault(m.group(1), []).append(inv)
+        for r in json.load(open(_afd_cf, encoding="utf-8")):
+            for name in re.split(r"\s*/\s*", r.get("cofinancier") or ""):
+                iid = next((i for rx, i in COFUND_ORGS if re.search(rx, name, re.I)), None)
+                if not iid or iid == "afd" or iid not in _inst_ids:
+                    continue
+                for inv in _by_proj.get(r.get("id_projet") or "", []):
+                    cfs = inv.setdefault("cofunders", [])
+                    if iid not in {c["id"] for c in cfs}:
+                        cfs.append({"id": iid, "as_named": name[:140], "src": "https://opendata.afd.fr/explore/dataset/donnees-aide-au-developpement-afd/table/?q=" + (r.get("id_projet") or ""),
+                                    "evidence": f"Named in the 'cofinancier' column of AFD's open data for project {r.get('id_projet')}"})
+                        inv.setdefault("cofund_project", "FR-3-" + (r.get("id_projet") or ""))
+    # ---- candidate statements from project documents (checked by hand before they count; see network.py)
+    COFIN_CANDIDATES = []
+    _cache = RAW / "cofin" / "cache.json"
+    if _cache.exists():
+        import hashlib
+        _by_url = {}
+        for inv in investments:
+            _by_url.setdefault((inv["source_url"] or "").rstrip("/"), []).append(inv)
+        _afd_proj = {}
+        for inv in investments:
+            m = re.match(r"afd:FR-3-([A-Z]{3}\d{4})", inv["investment_id"])
+            if m:
+                _afd_proj.setdefault(m.group(1), []).append(inv)
+        for url, c in json.load(open(_cache, encoding="utf-8")).items():
+            if not c.get("hits"):
+                continue
+            if c.get("kind") == "afd_sheet":
+                targets = [i for i in _afd_proj.get(c.get("parent") or "", []) if "on the EU's behalf" not in i["note"]][:1] or _afd_proj.get(c.get("parent") or "", [])[:1]
+            else:
+                targets = _by_url.get(((c.get("parent") if c.get("kind") == "eib_esds" else url) or "").rstrip("/"), [])[:1]
+            for inv in targets:
+                for named, sent in c["hits"]:
+                    for iid in named:
+                        if iid == inv["institution_id"] or iid not in _inst_ids:
+                            continue
+                        key = hashlib.sha1(f"{inv['investment_id']}|{iid}|{sent}".encode()).hexdigest()[:12]
+                        COFIN_CANDIDATES.append({"key": key, "deal_id": inv["investment_id"], "cofunder_id": iid, "quote": sent, "src": url,
+                                                 "kind": {"page": "Project page", "eib_esds": "EIB Environmental and Social Data Sheet", "afd_sheet": "AFD project sheet"}.get(c.get("kind"), c.get("kind"))})
+        print(f"Co-financing statements to check: {len(COFIN_CANDIDATES)}")
     for r in regional:  # contributions INTO the EUTF stay in the regional layer
         if re.search(r"emergency trust fund|fonds fiduciaire d.urgence|\bEUTF\b", r["title"], re.I) and r["institution_id"] != "eu-eutf":
             r["note"] = (r["note"] + " Contribution to the EU Emergency Trust Fund for Africa: its Franc Zone programmes are listed under EUTF, so do not add the two.").strip()
@@ -1907,6 +2077,11 @@ def step_normalize():
          "Deals you add from information requests and reports; each row needs a source link.", ["manual"], "Per source", "Figures"),
         ("programmes", "Programme sources", "European Commission country pages, EEAS, UN, institutions", "https://international-partnerships.ec.europa.eu/policies/global-gateway_en", "Hand-checked, each programme links its own source",
          "Team Europe Initiatives, Global Gateway flagships, EU envelopes and national programmes.", [], "Per source", "Programmes"),
+        ("cofin-docs", "Project documents read for co-financing statements", "EIB, AFD, Proparco, BIO, OeEB, EDFI MC and others",
+         "https://opendata.afd.fr/explore/dataset/fiches-projets-copie/", "Web pages and PDFs, monthly",
+         "EIB project pages and Environmental and Social Data Sheets, AFD project sheets and AFD's 'cofinancier' open data column, and DFI project pages. "
+         "Sentences naming another European institution with a co-financing phrase are listed for checking by hand; AFD's own cofinancier column is used directly.",
+         [], "Each publisher's terms", "Reference"),
         ("oecd-crs", "OECD Creditor Reporting System (1999-2009)", "OECD", "https://data-explorer.oecd.org/vis?lc=en&df[ds]=dsDisseminateFinalDMZ&df[id]=DSD_CRS%40DF_CRS&df[ag]=OECD.DCD.FSD", "Data interface (SDMX), monthly",
          "Project-level commitments of the EU institutions and EU member states' development banks, DFIs and export credit agencies in 1999-2009, "
          "used only for institution-years that no other source covers; debt relief left out.", ["oecd-crs"], "OECD terms (free reuse with attribution)", "Figures"),
@@ -2050,7 +2225,7 @@ def step_normalize():
                                                    "instrument", "instrument_detail", "tags", "impl_agency", "impl_ms", "sector_broad", "status", "year", "amount_eur", "amount_basis", "es_category",
                                                    "source_url", "note", "multi_country", "source_id")} | ({"efsd_guarantee": inv["efsd_guarantee"]} if inv.get("efsd_guarantee") else {}) | ({"cofunders": inv["cofunders"], "cofund_project": inv.get("cofund_project", "")} if inv.get("cofunders") else {})
                               for inv in investments],
-              "sources": SOURCES_OUT, "link_checks": LINK_CHECKS, "blending_cofin": BLENDING_COFIN, "contractors": CONTRACTORS,
+              "sources": SOURCES_OUT, "link_checks": LINK_CHECKS, "blending_cofin": BLENDING_COFIN, "cofin_candidates": COFIN_CANDIDATES, "contractors": CONTRACTORS,
               "allocations": [{k: a[k] for k in ("investment_id", "country", "amount_attributed_eur", "attribution_method",
                                                  "lat", "lon", "geo_precision")} for a in allocations]}
     json.dump(bundle, open(OUT / "tracker.json", "w"), ensure_ascii=False, separators=(",", ":"))
@@ -2081,7 +2256,7 @@ def step_build():
     (ROOT / "site" / "tracker.json").write_bytes((ROOT / "data" / "tracker.json").read_bytes())
     print("site/tracker.json published for the network tracker")
 
-FETCH_STEPS = ["reference", "iati", "iati_regional", "proparco", "bio", "wp", "eib", "cofides", "noneu", "oeeb", "eutf", "edfimc", "oecd"]
+FETCH_STEPS = ["reference", "iati", "iati_regional", "proparco", "bio", "wp", "eib", "cofides", "noneu", "oeeb", "eutf", "edfimc", "oecd", "cofin"]
 
 def main(steps):
     inv = ROOT / "data" / "investments.csv"
